@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::types;
-use cranelift_codegen::ir::{FuncRef, Function, InstBuilder, Value};
+use cranelift_codegen::ir::{FuncRef, Function, InstBuilder, MemFlags, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
 use cranelift_module::FuncId;
 
@@ -35,6 +35,18 @@ pub enum StdOp {
     ProcPipe,
     ProcPipeRead,
     ProcPipeWrite,
+    Syscall,
+    Load8,
+    Store8,
+    Load16,
+    Store16,
+    Load32,
+    Store32,
+    Load64,
+    Store64,
+    PtrAdd,
+    PtrToNum,
+    NumToPtr,
 }
 
 impl StdOp {
@@ -56,6 +68,18 @@ impl StdOp {
             "std.process.pipe" => Some(StdOp::ProcPipe),
             "std.process.pipeReadFd" => Some(StdOp::ProcPipeRead),
             "std.process.pipeWriteFd" => Some(StdOp::ProcPipeWrite),
+            "std.syscall" => Some(StdOp::Syscall),
+            "std.load8" => Some(StdOp::Load8),
+            "std.store8" => Some(StdOp::Store8),
+            "std.load16" => Some(StdOp::Load16),
+            "std.store16" => Some(StdOp::Store16),
+            "std.load32" => Some(StdOp::Load32),
+            "std.store32" => Some(StdOp::Store32),
+            "std.load64" => Some(StdOp::Load64),
+            "std.store64" => Some(StdOp::Store64),
+            "std.ptrAdd" => Some(StdOp::PtrAdd),
+            "std.ptrToNum" => Some(StdOp::PtrToNum),
+            "std.numToPtr" => Some(StdOp::NumToPtr),
             _ => None,
         }
     }
@@ -77,7 +101,18 @@ impl StdOp {
             StdOp::ProcExec1
             | StdOp::ProcExec2
             | StdOp::ProcPipeRead
-            | StdOp::ProcPipeWrite => IrType::Number,
+            | StdOp::ProcPipeWrite
+            | StdOp::Syscall
+            | StdOp::Load8
+            | StdOp::Store8
+            | StdOp::Load16
+            | StdOp::Store16
+            | StdOp::Load32
+            | StdOp::Store32
+            | StdOp::Load64
+            | StdOp::Store64
+            | StdOp::PtrToNum => IrType::Number,
+            StdOp::PtrAdd | StdOp::NumToPtr => IrType::Pointer,
         }
     }
 }
@@ -252,6 +287,68 @@ pub fn check_call(
             }
             Ok(Ty::Number)
         }
+        StdOp::Syscall => {
+            if n_args != 7 {
+                return Err("std.syscall accepts seven arguments (number, a1..a6)".into());
+            }
+            for (index, t) in arg_types.iter().enumerate() {
+                if !matches!(t, Ty::Number | Ty::Pointer | Ty::Boolean | Ty::Any) {
+                    return Err(format!("std.syscall argument {} must be an integer/Pointer, got {t:?}", index + 1));
+                }
+            }
+            Ok(Ty::Number)
+        }
+        StdOp::Load8 | StdOp::Load16 | StdOp::Load32 | StdOp::Load64 => {
+            if n_args != 1 {
+                return Err("std.loadN accepts one Pointer argument".into());
+            }
+            if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
+                return Err(format!("std.loadN expects a Pointer, got {:?}", arg_types[0]));
+            }
+            Ok(Ty::Number)
+        }
+        StdOp::Store8 | StdOp::Store16 | StdOp::Store32 | StdOp::Store64 => {
+            if n_args != 2 {
+                return Err("std.storeN accepts a Pointer and a number".into());
+            }
+            if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
+                return Err(format!("std.storeN expects a Pointer, got {:?}", arg_types[0]));
+            }
+            if !matches!(arg_types[1], Ty::Number | Ty::Boolean | Ty::Any) {
+                return Err(format!("std.storeN expects an integer value, got {:?}", arg_types[1]));
+            }
+            Ok(Ty::Number)
+        }
+        StdOp::PtrAdd => {
+            if n_args != 2 {
+                return Err("std.ptrAdd accepts a Pointer and a byte offset".into());
+            }
+            if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
+                return Err(format!("std.ptrAdd expects a Pointer, got {:?}", arg_types[0]));
+            }
+            if !matches!(arg_types[1], Ty::Number | Ty::Any) {
+                return Err(format!("std.ptrAdd expects a number offset, got {:?}", arg_types[1]));
+            }
+            Ok(Ty::Pointer)
+        }
+        StdOp::PtrToNum => {
+            if n_args != 1 {
+                return Err("std.ptrToNum accepts one Pointer argument".into());
+            }
+            if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
+                return Err(format!("std.ptrToNum expects a Pointer, got {:?}", arg_types[0]));
+            }
+            Ok(Ty::Number)
+        }
+        StdOp::NumToPtr => {
+            if n_args != 1 {
+                return Err("std.numToPtr accepts one number argument".into());
+            }
+            if !matches!(arg_types[0], Ty::Number | Ty::Any) {
+                return Err(format!("std.numToPtr expects a number, got {:?}", arg_types[0]));
+            }
+            Ok(Ty::Pointer)
+        }
     }
 }
 
@@ -272,6 +369,7 @@ pub enum StdFunc {
     ProcPipe,
     ProcPipeRead,
     ProcPipeWrite,
+    Syscall,
 }
 
 /// Context surface the codegen's std.* emission needs from the compiler.
@@ -458,6 +556,77 @@ pub fn emit_std_call(
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcPipeWrite), b.func);
             let call = b.ins().call(callee, &xs);
             Ok(b.func.dfg.inst_results(call)[0])
+        }
+        StdOp::Syscall => {
+            if args.len() != 7 {
+                return Err("std.syscall accepts seven expressions".into());
+            }
+            let xs = emit_arg_exprs(ctx, b, args, vars)?;
+            let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::Syscall), b.func);
+            let call = b.ins().call(callee, &xs);
+            Ok(b.func.dfg.inst_results(call)[0])
+        }
+        StdOp::Load8 | StdOp::Load16 | StdOp::Load32 | StdOp::Load64 => {
+            if args.len() != 1 {
+                return Err("std.loadN accepts one expression".into());
+            }
+            let ptr = ctx.emit_expr(b, &args[0], vars)?;
+            let flags = MemFlags::new();
+            Ok(match op {
+                StdOp::Load8 => {
+                    let x = b.ins().load(types::I8, flags, ptr, 0);
+                    b.ins().uextend(types::I64, x)
+                }
+                StdOp::Load16 => {
+                    let x = b.ins().load(types::I16, flags, ptr, 0);
+                    b.ins().uextend(types::I64, x)
+                }
+                StdOp::Load32 => {
+                    let x = b.ins().load(types::I32, flags, ptr, 0);
+                    b.ins().uextend(types::I64, x)
+                }
+                _ => b.ins().load(types::I64, flags, ptr, 0),
+            })
+        }
+        StdOp::Store8 | StdOp::Store16 | StdOp::Store32 | StdOp::Store64 => {
+            if args.len() != 2 {
+                return Err("std.storeN accepts two expressions".into());
+            }
+            let ptr = ctx.emit_expr(b, &args[0], vars)?;
+            let value = ctx.emit_expr(b, &args[1], vars)?;
+            let flags = MemFlags::new();
+            match op {
+                StdOp::Store8 => {
+                    let narrowed = b.ins().ireduce(types::I8, value);
+                    b.ins().store(flags, narrowed, ptr, 0);
+                }
+                StdOp::Store16 => {
+                    let narrowed = b.ins().ireduce(types::I16, value);
+                    b.ins().store(flags, narrowed, ptr, 0);
+                }
+                StdOp::Store32 => {
+                    let narrowed = b.ins().ireduce(types::I32, value);
+                    b.ins().store(flags, narrowed, ptr, 0);
+                }
+                _ => {
+                    b.ins().store(flags, value, ptr, 0);
+                }
+            };
+            Ok(value)
+        }
+        StdOp::PtrAdd => {
+            if args.len() != 2 {
+                return Err("std.ptrAdd accepts two expressions".into());
+            }
+            let ptr = ctx.emit_expr(b, &args[0], vars)?;
+            let offset = ctx.emit_expr(b, &args[1], vars)?;
+            Ok(b.ins().iadd(ptr, offset))
+        }
+        StdOp::PtrToNum | StdOp::NumToPtr => {
+            if args.len() != 1 {
+                return Err("std pointer conversions accept one expression".into());
+            }
+            ctx.emit_expr(b, &args[0], vars)
         }
         StdOp::FuncPtr => {
             if args.len() != 1 {

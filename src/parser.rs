@@ -165,7 +165,7 @@ impl Parser {
                 if let Expr::Var(ref obj_name) = x {
                     if obj_name == "console" && field == "log" {
                         x = Expr::Call("std.log".into(), args);
-                    } else if obj_name == "std" && (field == "log" || field == "in" || field == "parseNumber" || field == "toCString" || field == "fromCString" || field == "funcPtr" || field == "strlen" || field == "charAt" || field == "toF64" || field == "toF32" || field == "toInt") {
+                    } else if obj_name == "std" && (field == "log" || field == "in" || field == "parseNumber" || field == "toCString" || field == "fromCString" || field == "funcPtr" || field == "strlen" || field == "charAt" || field == "toF64" || field == "toF32" || field == "toInt" || field == "syscall" || field == "load8" || field == "store8" || field == "load16" || field == "store16" || field == "load32" || field == "store32" || field == "load64" || field == "store64" || field == "ptrAdd" || field == "ptrToNum" || field == "numToPtr") {
                         x = Expr::Call(format!("std.{field}"), args);
                     } else if let Some(members) = self.namespaces.get(obj_name) {
                         // `import * as ns`: resolve the call against the flat

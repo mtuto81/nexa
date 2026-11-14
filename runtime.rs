@@ -287,6 +287,51 @@ pub extern "C" fn nexa_live_capture_cells() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Raw syscall entry point
+// ---------------------------------------------------------------------------
+//
+// The language exposes `std.syscall(nr, a1..a6)` as a compiler intrinsic so the
+// standard library can perform Linux system calls without declaring any native
+// C interface. On x86_64 the kernel ABI uses rax for the number and
+// rdi/rsi/rdx/r10/r8/r9 for the arguments; rcx and r11 are clobbered.
+#[no_mangle]
+pub extern "C" fn nexa_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
+    // Printing goes through libc stdio, which buffers when stdout is a pipe or
+    // file. A process-terminating syscall (exit = 60, exit_group = 231) would
+    // otherwise discard anything still buffered -- notably a forked child's
+    // output. Flush before handing control to the kernel.
+    #[cfg(target_arch = "x86_64")]
+    if nr == 60 || nr == 231 {
+        unsafe { fflush(std::ptr::null_mut()) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let result: i64;
+        unsafe {
+            std::arch::asm!(
+                "syscall",
+                inlateout("rax") nr => result,
+                in("rdi") a1,
+                in("rsi") a2,
+                in("rdx") a3,
+                in("r10") a4,
+                in("r8") a5,
+                in("r9") a6,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        result
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (nr, a1, a2, a3, a4, a5, a6);
+        -38 // ENOSYS
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Time
 // ---------------------------------------------------------------------------
 

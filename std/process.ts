@@ -1,27 +1,27 @@
 // Bundled stdlib module: process group (std/process).
 //
-// Wraps fork/wait/exit as plain extern "C" calls (mirroring how the old
-// std.process.* intrinsics behaved). This ships inside the nexa binary and is
-// reached through the reserved `std/` import prefix:
-// `import * as process from "std/process";`.
-//
-// exec1/exec2 and the pipe trio (pipe/pipeReadFd/pipeWriteFd) remain
-// compiler-baked std.process.* intrinsics.
+// fork/wait/exit are raw Linux syscalls issued through std/sys, with the
+// wait-status word stored in Nexa-managed memory. No libc process wrappers
+// are declared. exec1/exec2 and the pipe fd accessors remain compiler-baked
+// `std.process.*` intrinsics for PATH-searching execvp and the two-fd pipe
+// buffer shape.
 
-extern "C" {
-  function nexa_process_fork(): number;
-  function nexa_process_wait(pid: number): number;
-  function nexa_process_exit(code: number): void;
-}
+import * as mem from "std/mem";
+import * as sys from "std/sys";
 
 export function fork(): number {
-  return unsafe { nexa_process_fork() };
+  return sys.sysFork();
 }
 
 export function wait(pid: number): number {
-  return unsafe { nexa_process_wait(pid) };
+  let status: Pointer = mem.alloc(4);
+  let result: number = sys.sysWait4(pid, status, 0, std.numToPtr(0));
+  let raw: number = std.load32(status);
+  mem.dealloc(status);
+  if (result < 0) { return result; }
+  return (raw / 256) % 256;
 }
 
 export function exit(code: number): void {
-  unsafe { nexa_process_exit(code); }
+  sys.sysExit(code);
 }

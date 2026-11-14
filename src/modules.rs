@@ -38,6 +38,7 @@ struct LoadedModule {
 // prefix is reserved for these; they are not searched as files on disk. Each
 // one is a normal Nexa module that happens to be compiled into the binary.
 const BUNDLED_STD: &[(&str, &str)] = &[
+    ("sys", include_str!("../std/sys.ts")),
     ("net", include_str!("../std/net.ts")),
     ("process", include_str!("../std/process.ts")),
     ("time", include_str!("../std/time.ts")),
