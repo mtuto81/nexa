@@ -65,34 +65,34 @@ construction are intentionally next.
 
 ## Current subset
 
-- `function name(a, b) { ... }`
-- integer and string literals
-- `number`, `string`, `boolean`, and `void` annotations are accepted
-- `let` and `const` declarations
-- local variables and integer parameters
-- `+`, `-`, `*`, `/`
-- comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`
-- strict equality syntax `===` (lowered to the current scalar equality path)
-- `%` modulo
-- booleans: `true`, `false`, `!`, `&&`, `||`
-- string concatenation with `string + string`
-- assignment to existing variables
-- `if`/`else` and `while`
-- `for` loops
-- `return`
-- `number[]` arrays with indexed reads and writes
-- `console.log(<numeric expression>)` and `console.log("text")`
+- Typed top-level functions, class constructors/methods, module globals, and
+  inferred local bindings. Ordinary top-level functions may infer a consistent
+  return type; parameters, externs, methods, generics, and closures stay
+  explicitly annotated.
+- `number`, `boolean`, `string`, `f32`, `f64`, `Pointer`, class/interface, and
+  `number[]`/`f32[]`/`f64[]` types, with the documented native ABI restrictions.
+- Integer and floating-point arithmetic, comparisons, booleans, string
+  concatenation/equality, conditionals, `while`/`for`, `for...of`, returns,
+  early-return reachability checks, and function-scope LIFO `defer`.
+- Fixed-layout classes, structural field-only interfaces, and object literals
+  only when checked against a named interface.
+- One-level closures with number/boolean captures, shared mutable capture
+  cells, and reference counting for closure environments/cells.
+- Sized and literal arrays, indexed reads/writes, and `.length`.
+- Named and namespace imports, exported functions/classes/module globals, and
+  bundled `std/fs`, `std/mem`, `std/net`, `std/process`, and `std/time` modules.
+- `extern "C"` calls inside `unsafe` blocks, including System V AMD64
+  struct-by-value ABI handling for supported layouts.
 
-Annotations are checked for the supported scalar and numeric-array subset.
-`any` and implicit function types are rejected until a checked boxed-value
-path exists; this prevents dynamic values from entering raw native operations.
-There is no control flow in the type checker for closures, objects, imports,
-or garbage collector semantics yet. Numeric arrays currently use a native
-preallocated storage path for the benchmark workload.
+The checker rejects unsupported TypeScript constructs before native lowering;
+`any` cannot enter the raw typed ABI. This is a native TypeScript subset, not a
+JavaScript runtime or a claim of full TypeScript compatibility. See
+[USAGE.md](USAGE.md) for safety and diagnostic behavior.
 
-Inferred local declarations are accepted when their initializer has a concrete
-supported type. Untyped function parameters and return values are rejected
-until inference and boxed-value lowering are implemented.
+The regression suite exercises each core category, including filesystem/time
+helpers, process execution, FFI layouts, closures/reference counts, modules,
+and diagnostics. Network loopback tests skip their runtime assertions when the
+host denies socket creation.
 
 ## Dependencies
 

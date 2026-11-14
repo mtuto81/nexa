@@ -221,7 +221,7 @@ int64_t nexa_print_cstr(int64_t tagged) {
     fputc('\n', stdout);
     return 0;
 }
-int64_t nexa_print_f64(double x) { printf("%g\n", x); return 0; }
+int64_t nexa_print_f64(double x) { printf("%.15g\n", x); return 0; }
 int64_t nexa_print_f32(float x) { printf("%g\n", x); return 0; }
 
 int64_t nexa_stdin_line(void) {

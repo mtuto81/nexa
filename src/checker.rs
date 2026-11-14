@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::{AssignOp, BinaryOp, Callee, ClassMember, Decl, Expr as SExpr, KeyValueProp, Lit, MemberProp, Module as SwcModule, ModuleItem, ObjectLit, Pat, Prop, PropName, PropOrSpread, Stmt as SStmt, TsExprWithTypeArgs, TsKeywordTypeKind, TsType, TsTypeElement};
 
 use crate::ir;
@@ -72,6 +73,80 @@ thread_local! { static ACTIVE_INTERFACES: std::cell::RefCell<HashMap<String, Vec
 // ACTIVE_INTERFACES) so `ns.member(...)` calls, `new ns.Class()`, and
 // `ns.global` reads resolve against the flat top-level names.
 thread_local! { static ACTIVE_NAMESPACES: std::cell::RefCell<HashMap<String, HashSet<String>>> = std::cell::RefCell::new(HashMap::new()); }
+
+// Top-level unannotated functions are registered before checking bodies so a
+// call can infer a later declaration, or recursively infer its dependencies.
+thread_local! { static INFER_FUNCTIONS: std::cell::RefCell<HashMap<String, swc_ecma_ast::Function>> = std::cell::RefCell::new(HashMap::new()); }
+thread_local! { static INFER_IN_PROGRESS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new()); }
+thread_local! { static INFER_RETURN_STACK: std::cell::RefCell<Vec<Vec<Option<Ty>>>> = const { std::cell::RefCell::new(Vec::new()) }; }
+// Functions known to terminate the process without returning. The bundled
+// std/process `exit` wrapper is recognized only when it forwards directly to
+// the runtime's declared nexa_process_exit symbol.
+thread_local! { static ACTIVE_NORETURN_CALLS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new()); }
+thread_local! { static DIAGNOSTIC_SOURCES: std::cell::RefCell<Vec<(String, String, u32)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+thread_local! { static DIAGNOSTIC_FALLBACK_SPAN: std::cell::RefCell<Option<Span>> = const { std::cell::RefCell::new(None) }; }
+
+pub(crate) fn set_diagnostic_source(filename: &str, source: &str, base: u32) {
+    DIAGNOSTIC_SOURCES.with(|ctx| *ctx.borrow_mut() = vec![(filename.to_string(), source.to_string(), base)]);
+}
+
+/// Installs per-module source buffers for a flattened source file. Each tuple's
+/// base is the SWC BytePos corresponding to byte zero of that module's buffer.
+pub(crate) fn set_diagnostic_sources(sources: Vec<(String, String, u32)>) {
+    DIAGNOSTIC_SOURCES.with(|ctx| *ctx.borrow_mut() = sources);
+}
+
+pub(crate) fn diagnostic_at_current_offset(offset: usize, message: String) -> String {
+    DIAGNOSTIC_SOURCES.with(|ctx| {
+        let ctx = ctx.borrow();
+        let Some(base) = ctx.iter().map(|(_, _, base)| *base).min() else { return message; };
+        let position = BytePos(base.saturating_add(offset.min(u32::MAX as usize) as u32));
+        let span = Span::new(position, position);
+        let source = ctx.iter().find(|(_, source, source_base)| {
+            position.0 >= *source_base && position.0.saturating_sub(*source_base) as usize <= source.len()
+        });
+        let Some((filename, source, source_base)) = source else { return message; };
+        format_diagnostic(filename, source, *source_base, span, message)
+    })
+}
+
+pub(crate) fn diagnostic_at(span: Span, message: String) -> String {
+    DIAGNOSTIC_SOURCES.with(|ctx| {
+        let ctx = ctx.borrow();
+        let source = ctx.iter().find(|(_, source, base)| {
+            if span.lo.0 < *base { return false; }
+            let offset = span.lo.0.saturating_sub(*base) as usize;
+            offset <= source.len()
+        });
+        let Some((filename, source, base)) = source else { return message; };
+        format_diagnostic(filename, source, *base, span, message)
+    })
+}
+
+pub(crate) fn diagnostic_at_source(filename: &str, source: &str, base: u32, span: Span, message: String) -> String {
+    format_diagnostic(filename, source, base, span, message)
+}
+
+pub(crate) fn diagnostic_at_offset(filename: &str, source: &str, offset: usize, message: String) -> String {
+    let position = BytePos(offset.min(u32::MAX as usize) as u32);
+    format_diagnostic(filename, source, 0, Span::new(position, position), message)
+}
+
+fn set_fallback_span(span: Span) {
+    DIAGNOSTIC_FALLBACK_SPAN.with(|current| *current.borrow_mut() = Some(span));
+}
+
+fn format_diagnostic(filename: &str, source: &str, base: u32, span: Span, message: String) -> String {
+    if message.contains(": error: ") { return message; }
+    let offset = span.lo.0.saturating_sub(base) as usize;
+    let offset = offset.min(source.len());
+    let offset = (0..=offset).rev().find(|i| source.is_char_boundary(*i)).unwrap_or(0);
+    let prefix = &source[..offset];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    let column = source[line_start..offset].encode_utf16().count() + 1;
+    format!("{filename}:{line}:{column}: error: {message}")
+}
 
 // If `prop` is a member of the active namespace `ns`, return its flat name.
 fn ns_member_name(ns: &str, prop: &MemberProp) -> Option<String> {
@@ -219,6 +294,10 @@ fn walk_idents(e: &SExpr, out: &mut Vec<String>) {
     }
 }
 fn check_expr(e: &SExpr, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String, FnSig>, classes: &mut HashMap<String, ClassDef>, generics: &HashMap<String, GenSig>, insts: &mut Vec<(String, Ty)>) -> Result<Ty, String> {
+    check_expr_inner(e, env, fns, classes, generics, insts).map_err(|error| diagnostic_at(e.span(), error))
+}
+
+fn check_expr_inner(e: &SExpr, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String, FnSig>, classes: &mut HashMap<String, ClassDef>, generics: &HashMap<String, GenSig>, insts: &mut Vec<(String, Ty)>) -> Result<Ty, String> {
     match e {
         SExpr::Lit(Lit::Num(n)) => Ok(if (n.raw.as_deref().map_or(false, |r| r.contains('.') || r.contains('e') || r.contains('E'))) || n.value.fract() != 0.0 { Ty::F64 } else { Ty::Number }), SExpr::Lit(Lit::Bool(_)) => Ok(Ty::Boolean), SExpr::Lit(Lit::Str(_)) => Ok(Ty::String),
         SExpr::Lit(_) => Err("Nexa supports only number, boolean, and string literals".into()),
@@ -244,13 +323,21 @@ fn check_expr(e: &SExpr, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String
                     _ => None,
                 });
             }
+            if op == stdlib::StdOp::FuncPtr {
+                if let Some(target) = func_ptr_literal.as_deref() {
+                    if fns.get(target).is_some_and(|sig| sig.ret == Ty::Any) {
+                        ensure_inferred_return(target, fns, classes, generics, insts)?;
+                    }
+                }
+            }
             return stdlib::check_call(op, c.args.len(), &arg_types, func_ptr_literal.as_deref(), env, fns);
-        } if c.type_args.is_some() && !generics.contains_key(&name) { return Err(format!("type arguments are only allowed when calling generic functions; {name} is not generic")); } if let Some(sig) = generics.get(&name) { let Some(targs) = c.type_args.as_deref().map(|t| t.params.as_slice()) else { return Err(format!("generic function {name} requires an explicit type instantiation at every call site, e.g. {name}<number>(...)")); }; if targs.len() != 1 { return Err("Nexa supports only a single type argument per generic call".into()); } let ty = resolve_type_arg(&targs[0])?; if matches!(ty, Ty::Void | Ty::Any) { return Err(format!("cannot instantiate {name} with void or any")); } if let Some(bound) = sig.bound { if !assignable(bound, ty, classes)? { return Err(format!("type argument {ty:?} does not satisfy bound {bound:?} for generic function {name}")); } } let subst = |g: &GTy| match g { GTy::Concrete(t) => *t, GTy::Param => ty }; if sig.params.len() != c.args.len() { return Err(format!("function {name} expects {} arguments", sig.params.len())); } for (p, a) in sig.params.iter().zip(&c.args) { let expected = subst(p); let t = if let SExpr::Object(obj) = &*a.expr { check_object_literal(obj, expected, env, fns, classes, generics, insts)? } else { check_expr(&a.expr, env, fns, classes, generics, insts)? }; if !assignable(expected, t, classes)? { return Err(format!("argument type {t:?} does not match {expected:?}")); } } insts.push((name.clone(), ty)); return Ok(subst(&sig.ret)); } if env.get(&name) == Some(&Ty::ClosureNumber) { if !c.args.is_empty() { return Err("Nexa v1 closures take no arguments".into()); } return Ok(Ty::Number); } let sig = fns.get(&name).ok_or_else(|| format!("unknown function {name}"))?.clone(); if sig.params.len() != c.args.len() { return Err(format!("function {name} expects {} arguments", sig.params.len())); } for (p, a) in sig.params.iter().zip(&c.args) { let t = if let SExpr::Object(obj) = &*a.expr { check_object_literal(obj, *p, env, fns, classes, generics, insts)? } else { check_expr(&a.expr, env, fns, classes, generics, insts)? }; if !assignable(*p, t, classes)? { return Err(format!("argument type {t:?} does not match {p:?}")); } } Ok(sig.ret) }
+        } if c.type_args.is_some() && !generics.contains_key(&name) { return Err(format!("type arguments are only allowed when calling generic functions; {name} is not generic")); } if let Some(sig) = generics.get(&name) { let Some(targs) = c.type_args.as_deref().map(|t| t.params.as_slice()) else { return Err(format!("generic function {name} requires an explicit type instantiation at every call site, e.g. {name}<number>(...)")); }; if targs.len() != 1 { return Err("Nexa supports only a single type argument per generic call".into()); } let ty = resolve_type_arg(&targs[0])?; if matches!(ty, Ty::Void | Ty::Any) { return Err(format!("cannot instantiate {name} with void or any")); } if let Some(bound) = sig.bound { if !assignable(bound, ty, classes)? { return Err(format!("type argument {ty:?} does not satisfy bound {bound:?} for generic function {name}")); } } let subst = |g: &GTy| match g { GTy::Concrete(t) => *t, GTy::Param => ty }; if sig.params.len() != c.args.len() { return Err(format!("function {name} expects {} arguments", sig.params.len())); } for (p, a) in sig.params.iter().zip(&c.args) { let expected = subst(p); let t = if let SExpr::Object(obj) = &*a.expr { check_object_literal(obj, expected, env, fns, classes, generics, insts)? } else { check_expr(&a.expr, env, fns, classes, generics, insts)? }; if !assignable(expected, t, classes)? { return Err(format!("argument type {t:?} does not match {expected:?}")); } } insts.push((name.clone(), ty)); return Ok(subst(&sig.ret)); } if env.get(&name) == Some(&Ty::ClosureNumber) { if !c.args.is_empty() { return Err("Nexa v1 closures take no arguments".into()); } return Ok(Ty::Number); } if fns.get(&name).is_some_and(|sig| sig.ret == Ty::Any) { ensure_inferred_return(&name, fns, classes, generics, insts)?; } let sig = fns.get(&name).ok_or_else(|| format!("unknown function {name}"))?.clone(); if sig.params.len() != c.args.len() { return Err(format!("function {name} expects {} arguments", sig.params.len())); } for (p, a) in sig.params.iter().zip(&c.args) { let t = if let SExpr::Object(obj) = &*a.expr { check_object_literal(obj, *p, env, fns, classes, generics, insts)? } else { check_expr(&a.expr, env, fns, classes, generics, insts)? }; if !assignable(*p, t, classes)? { return Err(format!("argument type {t:?} does not match {p:?}")); } } Ok(sig.ret) }
         SExpr::New(n) => { let class_name = match &*n.callee { SExpr::Ident(i) => Some(i.sym.to_string()), SExpr::Member(m) => ns_callee(&m.obj, &m.prop), _ => None }; if let Some(class_name) = class_name { if class_name == "Array" { if n.args.as_deref().map_or(true, |a| a.is_empty()) || n.args.as_deref().unwrap().len() != 1 { return Err("new Array<T>(n) requires exactly one size argument".into()); } if !compatible(Ty::Number, check_expr(&n.args.as_deref().unwrap()[0].expr, env, fns, classes, generics, insts)?) { return Err("array size must be a number".into()); } let elem = n.type_args.as_deref().and_then(|t| t.params.first()).map(|t| resolve_type_arg(t)).transpose()?.unwrap_or(Ty::Number); if !matches!(elem, Ty::Number | Ty::F32 | Ty::F64) { return Err("new Array requires a number, f32, or f64 element type".into()); } return Ok(match elem { Ty::F32 => Ty::Float32Array, Ty::F64 => Ty::Float64Array, _ => Ty::NumberArray }); } let cls = classes.get(&class_name).ok_or_else(|| format!("unknown class {class_name}"))?; let ctor_name = &cls.constructor_name; let sig = fns.get(ctor_name).ok_or_else(|| format!("unknown constructor {ctor_name}"))?; if sig.params.len() != n.args.as_deref().unwrap_or(&[]).len() + 1 { return Err(format!("constructor {} expects {} arguments (including implicit this)", ctor_name, sig.params.len())); } Ok(Ty::Class(leak_str(&class_name))) } else { Err("new requires a class name".into()) } }
         SExpr::Arrow(a) => {
             if !a.params.is_empty() { return Err("Nexa v1 closures take no arguments".into()); }
             if a.type_params.is_some() { return Err("generic closures are not supported; use a generic function declaration".into()); }
             if let Some(rt) = &a.return_type { if ts_type(&rt.type_ann)? != Some(Ty::Number) { return Err("Nexa v1 closures must return number".into()); } }
+            else { return Err("Nexa requires an explicit return type for closures".into()); }
             match &*a.body {
                 swc_ecma_ast::ArrowFunctionBody::FunctionBody(b) => for s in &b.stmts { check_stmt(s, env, fns, classes, Ty::Number, generics, insts)?; },
                 swc_ecma_ast::ArrowFunctionBody::Expr(_) => return Err("Nexa v1 closures require a block body".into()),
@@ -262,6 +349,10 @@ fn check_expr(e: &SExpr, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String
     }
 }
 fn check_stmt(s: &SStmt, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String, FnSig>, classes: &mut HashMap<String, ClassDef>, ret: Ty, generics: &HashMap<String, GenSig>, insts: &mut Vec<(String, Ty)>) -> Result<(), String> {
+    check_stmt_inner(s, env, fns, classes, ret, generics, insts).map_err(|error| diagnostic_at(s.span(), error))
+}
+
+fn check_stmt_inner(s: &SStmt, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String, FnSig>, classes: &mut HashMap<String, ClassDef>, ret: Ty, generics: &HashMap<String, GenSig>, insts: &mut Vec<(String, Ty)>) -> Result<(), String> {
     match s {
         SStmt::Decl(Decl::Var(v)) => for d in &v.decls { let Pat::Ident(i) = &d.name else { return Err("Nexa local declarations require identifiers".into()); }; let actual = match d.init.as_ref() { Some(init) => { let declared_ann = type_annotation(i.type_ann.as_deref())?; if let SExpr::Object(obj) = &**init { let expected = declared_ann.ok_or_else(|| format!("object literal initializer for `{}` requires an explicit named interface annotation", i.id.sym))?; check_object_literal(obj, expected, env, fns, classes, generics, insts)? } else { check_expr(init, env, fns, classes, generics, insts)? } } None => Ty::Any }; if actual == Ty::Any { return Err(format!("Nexa requires an initializer or concrete annotation for {}", i.id.sym)); } let declared = type_annotation(i.type_ann.as_deref())?.unwrap_or(actual); if !assignable(declared, actual, classes)? { return Err(format!("initializer type {actual:?} does not match {declared:?}")); } env.insert(i.id.sym.to_string(), declared); },
         SStmt::Decl(Decl::Class(c)) => {
@@ -323,7 +414,16 @@ fn check_stmt(s: &SStmt, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String
             classes.insert(class_name.clone(), ClassDef { name: class_name, fields: fields.into_iter().map(|(n, t)| (n, ty_to_ir(t))).collect(), constructor_name, method_names });
         }
         SStmt::Expr(e) => { check_expr(&e.expr, env, fns, classes, generics, insts)?; },
-        SStmt::Return(r) => { let actual = r.arg.as_ref().map(|x| check_expr(x, env, fns, classes, generics, insts)).transpose()?.unwrap_or(Ty::Void); if !assignable(ret, actual, classes)? { return Err(format!("return type {actual:?} does not match {ret:?}")); } },
+        SStmt::Return(r) => {
+            let actual = r.arg.as_ref().map(|x| check_expr(x, env, fns, classes, generics, insts)).transpose()?.unwrap_or(Ty::Void);
+            if ret == Ty::Any {
+                INFER_RETURN_STACK.with(|stack| {
+                    if let Some(active) = stack.borrow_mut().last_mut() { active.push(r.arg.as_ref().map(|_| actual)); }
+                });
+            } else if !assignable(ret, actual, classes)? {
+                return Err(format!("return type {actual:?} does not match {ret:?}"));
+            }
+        },
         SStmt::Block(b) => for s in &b.stmts { check_stmt(s, env, fns, classes, ret, generics, insts)?; },
         SStmt::If(i) => { let t = check_expr(&i.test, env, fns, classes, generics, insts)?; if t != Ty::Boolean && t != Ty::Any { return Err("if condition must be boolean".into()); } check_stmt(&i.cons, env, fns, classes, ret, generics, insts)?; if let Some(a) = &i.alt { check_stmt(a, env, fns, classes, ret, generics, insts)?; } },
         SStmt::While(w) => { let t = check_expr(&w.test, env, fns, classes, generics, insts)?; if t != Ty::Boolean && t != Ty::Any { return Err("while condition must be boolean".into()); } check_stmt(&w.body, env, fns, classes, ret, generics, insts)?; },
@@ -333,9 +433,156 @@ fn check_stmt(s: &SStmt, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String
         _ => return Err("unsupported statement in Nexa type checker".into()),
     } Ok(())
 }
-pub(crate) fn check_module(module: &SwcModule) -> Result<(), String> { check_module_with_externs(module, &HashMap::new(), &HashMap::new()) }
+pub(crate) fn check_module(module: &SwcModule) -> Result<(), String> { check_module_with_externs(module, &HashMap::new(), &HashMap::new()).map(|_| ()) }
 
-pub(crate) fn check_module_with_externs(module: &SwcModule, externs: &HashMap<String, ExternSig>, namespaces: &HashMap<String, HashSet<String>>) -> Result<(), String> {
+fn block_can_reach_end(stmts: &[SStmt]) -> bool {
+    let mut reachable = true;
+    for stmt in stmts {
+        if !reachable { break; }
+        reachable = stmt_can_reach_end(stmt);
+    }
+    reachable
+}
+
+fn stmt_can_reach_end(stmt: &SStmt) -> bool {
+    match stmt {
+        SStmt::Return(_) => false,
+        SStmt::Block(block) => block_can_reach_end(&block.stmts),
+        SStmt::If(stmt) => match const_bool(&stmt.test) {
+            Some(true) => stmt_can_reach_end(&stmt.cons),
+            Some(false) => stmt.alt.as_deref().map_or(true, stmt_can_reach_end),
+            None => match &stmt.alt {
+                Some(alt) => stmt_can_reach_end(&stmt.cons) || stmt_can_reach_end(alt),
+                None => true,
+            },
+        },
+        // There is no `break` statement in the supported subset. A proven
+        // always-true loop therefore either returns or loops forever.
+        SStmt::While(stmt) if const_bool(&stmt.test) == Some(true) => false,
+        SStmt::For(stmt) if stmt.test.as_deref().map_or(true, |test| const_bool(test) == Some(true)) => false,
+        SStmt::Expr(expr) if is_noreturn_call(&expr.expr) => false,
+        _ => true,
+    }
+}
+
+fn const_bool(expr: &SExpr) -> Option<bool> {
+    match expr {
+        SExpr::Lit(Lit::Bool(value)) => Some(value.value),
+        SExpr::Paren(paren) => const_bool(&paren.expr),
+        SExpr::Unary(unary) if unary.op == swc_ecma_ast::UnaryOp::Bang => {
+            const_bool(&unary.arg).map(|value| !value)
+        }
+        _ => None,
+    }
+}
+
+fn is_noreturn_call(expr: &SExpr) -> bool {
+    let SExpr::Call(call) = expr else { return false; };
+    let target = match &call.callee {
+        Callee::Expr(callee) => match &**callee {
+            SExpr::Ident(ident) => Some(ident.sym.to_string()),
+            SExpr::Member(member) => ns_callee(&member.obj, &member.prop),
+            _ => None,
+        },
+        _ => None,
+    };
+    target.is_some_and(|name| ACTIVE_NORETURN_CALLS.with(|calls| calls.borrow().contains(&name)))
+}
+
+fn is_single_process_exit_call(body: &swc_ecma_ast::FunctionBody) -> bool {
+    fn only_call(stmt: &SStmt) -> bool {
+        match stmt {
+            SStmt::Block(block) if block.stmts.len() == 1 => only_call(&block.stmts[0]),
+            SStmt::Expr(expr) => {
+                let SExpr::Call(call) = &*expr.expr else { return false; };
+                matches!(&call.callee, Callee::Expr(callee) if matches!(&**callee, SExpr::Ident(ident) if &*ident.sym == "nexa_process_exit"))
+            }
+            _ => false,
+        }
+    }
+    body.stmts.len() == 1 && only_call(&body.stmts[0])
+}
+
+fn ensure_inferred_return(
+    name: &str,
+    fns: &mut HashMap<String, FnSig>,
+    classes: &mut HashMap<String, ClassDef>,
+    generics: &HashMap<String, GenSig>,
+    insts: &mut Vec<(String, Ty)>,
+) -> Result<Ty, String> {
+    if let Some(sig) = fns.get(name) {
+        if sig.ret != Ty::Any { return Ok(sig.ret); }
+    }
+    let function = INFER_FUNCTIONS.with(|functions| functions.borrow().get(name).cloned());
+    let Some(function) = function else {
+        return fns.get(name).map(|sig| sig.ret).ok_or_else(|| format!("unknown function {name}"));
+    };
+    let recursive = INFER_IN_PROGRESS.with(|active| !active.borrow_mut().insert(name.to_string()));
+    if recursive {
+        return Err(format!("cannot infer return type of ‘{name}’: recursive; add an explicit return type"));
+    }
+
+    let result = (|| {
+        let mut env = HashMap::new();
+        for param in &function.params {
+            let Pat::Ident(ident) = &param.pat else {
+                return Err("Nexa function parameters require identifiers".into());
+            };
+            env.insert(
+                ident.id.sym.to_string(),
+                required_type(ident.type_ann.as_deref(), "function parameter")?,
+            );
+        }
+
+        INFER_RETURN_STACK.with(|stack| stack.borrow_mut().push(Vec::new()));
+        let body_result: Result<(), String> = (|| {
+            let body = function.body.as_ref().ok_or_else(|| format!("function {name} has no body"))?;
+            for stmt in &body.stmts {
+                check_stmt(stmt, &mut env, fns, classes, Ty::Any, generics, insts)?;
+            }
+            Ok(())
+        })();
+        let returns = INFER_RETURN_STACK.with(|stack| stack.borrow_mut().pop().unwrap_or_default());
+        body_result?;
+        let inferred = match returns.first().copied() {
+            None => Ty::Void,
+            Some(None) if returns.iter().all(Option::is_none) => Ty::Void,
+            Some(None) | Some(Some(_)) if returns.iter().any(Option::is_none) => {
+                return Err(format!("bare and value returns disagree in {name}; add an explicit return type"));
+            }
+            Some(None) => Ty::Void,
+            Some(Some(first)) => {
+                if returns.iter().any(|ty| *ty != Some(first)) {
+                    return Err(format!("return types disagree in {name}; add an explicit return type"));
+                }
+                first
+            }
+        };
+        if inferred != Ty::Void {
+            let body = function.body.as_ref().expect("inference registered functions with bodies");
+            if block_can_reach_end(&body.stmts) {
+                return Err(format!("function {name} may reach its end without returning {inferred:?}"));
+            }
+        }
+        if let Some(sig) = fns.get_mut(name) { sig.ret = inferred; }
+        Ok(inferred)
+    })();
+    INFER_IN_PROGRESS.with(|active| { active.borrow_mut().remove(name); });
+    result
+}
+
+pub(crate) fn check_module_with_externs(module: &SwcModule, externs: &HashMap<String, ExternSig>, namespaces: &HashMap<String, HashSet<String>>) -> Result<HashMap<String, Ty>, String> {
+    DIAGNOSTIC_FALLBACK_SPAN.with(|current| *current.borrow_mut() = None);
+    check_module_with_externs_inner(module, externs, namespaces).map_err(|error| {
+        if error.contains(": error: ") { return error; }
+        DIAGNOSTIC_FALLBACK_SPAN.with(|current| current.borrow().map_or(error.clone(), |span| diagnostic_at(span, error)))
+    })
+}
+
+fn check_module_with_externs_inner(module: &SwcModule, externs: &HashMap<String, ExternSig>, namespaces: &HashMap<String, HashSet<String>>) -> Result<HashMap<String, Ty>, String> {
+    INFER_FUNCTIONS.with(|functions| functions.borrow_mut().clear());
+    INFER_IN_PROGRESS.with(|active| active.borrow_mut().clear());
+    INFER_RETURN_STACK.with(|stack| stack.borrow_mut().clear());
     let mut fns = HashMap::new();
     for (name, sig) in externs {
         fns.insert(name.clone(), FnSig { params: sig.params.clone(), ret: sig.ret });
@@ -349,7 +596,24 @@ pub(crate) fn check_module_with_externs(module: &SwcModule, externs: &HashMap<St
     let mut global_index: HashMap<String, usize> = HashMap::new();
     ACTIVE_INTERFACES.with(|s| *s.borrow_mut() = HashMap::new());
     ACTIVE_NAMESPACES.with(|s| *s.borrow_mut() = namespaces.clone());
+    let mut noreturn_calls = HashSet::new();
+    if externs.contains_key("exit") { noreturn_calls.insert("exit".to_string()); }
+    if externs.contains_key("nexa_process_exit") {
+        noreturn_calls.insert("nexa_process_exit".to_string());
+        for item in &module.body {
+            set_fallback_span(item.span());
+            if let ModuleItem::Stmt(SStmt::Decl(Decl::Fn(function))) = item {
+                if &*function.ident.sym == "exit"
+                    && function.function.body.as_ref().is_some_and(is_single_process_exit_call)
+                {
+                    noreturn_calls.insert("exit".to_string());
+                }
+            }
+        }
+    }
+    ACTIVE_NORETURN_CALLS.with(|calls| *calls.borrow_mut() = noreturn_calls);
     for item in &module.body {
+        set_fallback_span(item.span());
         match item {
             ModuleItem::Stmt(SStmt::Decl(Decl::Fn(f))) => {
                 let name = f.ident.sym.to_string();
@@ -370,7 +634,14 @@ pub(crate) fn check_module_with_externs(module: &SwcModule, externs: &HashMap<St
                 } else {
                     if generics.contains_key(&name) { return Err(format!("duplicate function definition {name}")); }
                     let params = f.function.params.iter().map(|p| match &p.pat { Pat::Ident(i) => required_type(i.type_ann.as_deref(), "function parameter"), _ => Err("Nexa function parameters require identifiers".into()) }).collect::<Result<Vec<_>, String>>()?;
-                    let ret = required_type(f.function.return_type.as_deref(), "function return type")?;
+                    let ret = match f.function.return_type.as_deref() {
+                        Some(annotation) => required_type(Some(annotation), "function return type")?,
+                        None if f.function.body.is_some() => {
+                            INFER_FUNCTIONS.with(|functions| { functions.borrow_mut().insert(name.clone(), *f.function.clone()); });
+                            Ty::Any
+                        }
+                        None => return Err(format!("function declaration {name} requires an explicit return type")),
+                    };
                     fns.insert(name, FnSig { params, ret });
                 }
             }
@@ -484,6 +755,7 @@ pub(crate) fn check_module_with_externs(module: &SwcModule, externs: &HashMap<St
     }
     let mut declared: HashMap<String, Ty> = HashMap::new();
     for (i, (name, ty, init)) in global_decls.iter().enumerate() {
+        set_fallback_span(init.span());
         let mut refs = Vec::new();
         walk_idents(init, &mut refs);
         for r in refs {
@@ -499,19 +771,31 @@ pub(crate) fn check_module_with_externs(module: &SwcModule, externs: &HashMap<St
         declared.insert(name.clone(), *ty);
     }
     GLOBAL_ENV.lock().unwrap().clone_from(&globals);
+    let mut inferred_returns = HashMap::new();
     for item in &module.body {
+        set_fallback_span(item.span());
         match item {
             ModuleItem::Stmt(SStmt::Decl(Decl::Fn(f))) => {
                 if f.function.type_params.is_some() { continue; }
+                let name = f.ident.sym.to_string();
                 let mut env = HashMap::new();
                 for p in &f.function.params {
                     let Pat::Ident(i) = &p.pat else { return Err("Nexa function parameters require identifiers".into()); };
                     env.insert(i.id.sym.to_string(), required_type(i.type_ann.as_deref(), "function parameter")?);
                 }
-                let ret = required_type(f.function.return_type.as_deref(), "function return type")?;
+                let ret = if f.function.return_type.is_some() {
+                    required_type(f.function.return_type.as_deref(), "function return type")?
+                } else {
+                    let inferred = ensure_inferred_return(&name, &mut fns, &mut classes, &generics, &mut insts)?;
+                    inferred_returns.insert(name.clone(), inferred);
+                    inferred
+                };
                 if let Some(body) = &f.function.body {
                     for s in &body.stmts {
                         check_stmt(s, &mut env, &mut fns, &mut classes, ret, &generics, &mut insts)?;
+                    }
+                    if ret != Ty::Void && block_can_reach_end(&body.stmts) {
+                        return Err(format!("function {name} may reach its end without returning {ret:?}"));
                     }
                 }
             }
@@ -587,5 +871,5 @@ pub(crate) fn check_module_with_externs(module: &SwcModule, externs: &HashMap<St
     GLOBAL_ENV.lock().unwrap().clear();
     ACTIVE_INTERFACES.with(|s| *s.borrow_mut() = HashMap::new());
     ACTIVE_NAMESPACES.with(|s| *s.borrow_mut() = HashMap::new());
-    Ok(())
+    Ok(inferred_returns)
 }

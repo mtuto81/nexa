@@ -1,4 +1,4 @@
-use swc_common::{sync::Lrc, FileName, SourceMap};
+use swc_common::{sync::Lrc, FileName, SourceMap, Spanned};
 use swc_ecma_ast::{EsVersion, Module as SwcModule};
 use swc_ecma_parser::{lexer::Lexer, Parser as SwcParser, StringInput, Syntax, TsSyntax};
 use std::{collections::{HashMap, HashSet}, env, fs, path::{Path, PathBuf}, process::Command};
@@ -55,8 +55,14 @@ impl Drop for BuildTempDir {
 }
 
 fn parse_swc_module(source: &str, filename: &str) -> Result<SwcModule, String> {
+    parse_swc_module_with_base(source, filename).map(|(module, _)| module)
+}
+
+fn parse_swc_module_with_base(source: &str, filename: &str) -> Result<(SwcModule, u32), String> {
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(FileName::Custom(filename.into()).into(), source.to_string());
+    let base = fm.start_pos.0;
+    checker::set_diagnostic_source(filename, source, base);
     let lexer = Lexer::new(
         Syntax::Typescript(TsSyntax { tsx: false, decorators: true, ..Default::default() }),
         EsVersion::latest(),
@@ -64,17 +70,17 @@ fn parse_swc_module(source: &str, filename: &str) -> Result<SwcModule, String> {
         None,
     );
     let mut parser = SwcParser::new_from(lexer);
-    let module = parser.parse_module().map_err(|e| format!("TypeScript parse error: {e:?}"))?;
+    let module = parser.parse_module().map_err(|e| checker::diagnostic_at(e.span(), format!("TypeScript syntax error: {e:?}")))?;
     let errors = parser.take_errors();
-    if let Some(error) = errors.into_iter().next() { return Err(format!("TypeScript parse error: {error:?}")); }
-    Ok(module)
+    if let Some(error) = errors.into_iter().next() { return Err(checker::diagnostic_at(error.span(), format!("TypeScript syntax error: {error:?}"))); }
+    Ok((module, base))
 }
 
 fn parse_typescript(source: &str, filename: &str) -> Result<(), String> {
-    let (externs, clean) = extract_extern_blocks(source)?;
-    let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean)?)?;
+    let (externs, clean) = extract_extern_blocks_named(source, filename)?;
+    let swc_src = blank_defer_markers(&blank_unsafe_markers_named(&clean, filename)?)?;
     let module = parse_swc_module(&swc_src, filename)?;
-    check_module_with_externs(&module, &externs, &HashMap::new())
+    check_module_with_externs(&module, &externs, &HashMap::new()).map(|_| ())
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +183,10 @@ fn parse_extern_block(inner: &str) -> Result<Vec<(String, ExternSig)>, String> {
 }
 
 fn extract_extern_blocks(source: &str) -> Result<(HashMap<String, ExternSig>, String), String> {
+    extract_extern_blocks_named(source, "<input>")
+}
+
+pub(crate) fn extract_extern_blocks_named(source: &str, filename: &str) -> Result<(HashMap<String, ExternSig>, String), String> {
     let mut out: Vec<u8> = source.as_bytes().to_vec();
     let mut externs: HashMap<String, ExternSig> = HashMap::new();
     let mut search_from = 0usize;
@@ -184,19 +194,19 @@ fn extract_extern_blocks(source: &str) -> Result<(HashMap<String, ExternSig>, St
         let b = source.as_bytes();
         let mut i = start + "extern".len();
         while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-        if i >= b.len() || b[i] != b'"' { return Err("expected an ABI string literal after extern".into()); }
+        if i >= b.len() || b[i] != b'"' { return Err(checker::diagnostic_at_offset(filename, source, start, "expected an ABI string literal after extern".into())); }
         i += 1;
         let q = i;
         while i < b.len() && b[i] != b'"' { i += 1; }
-        if i >= b.len() { return Err("unterminated ABI string after extern".into()); }
+        if i >= b.len() { return Err(checker::diagnostic_at_offset(filename, source, start, "unterminated ABI string after extern".into())); }
         let abi = &source[q..i];
         i += 1;
-        if abi != "C" { return Err(format!("unsupported extern ABI \"{abi}\"; only \"C\" is supported")); }
+        if abi != "C" { return Err(checker::diagnostic_at_offset(filename, source, start, format!("unsupported extern ABI \"{abi}\"; only \"C\" is supported"))); }
         while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-        if i >= b.len() || b[i] != b'{' { return Err("expected { to open the extern \"C\" block".into()); }
-        let close = match_brace(source, i).map_err(|_| "unterminated extern \"C\" block".to_string())?;
-        for (name, sig) in parse_extern_block(&source[i + 1..close])? {
-            if externs.insert(name.clone(), sig).is_some() { return Err(format!("duplicate extern declaration of {name}")); }
+        if i >= b.len() || b[i] != b'{' { return Err(checker::diagnostic_at_offset(filename, source, start, "expected { to open the extern \"C\" block".into())); }
+        let close = match_brace(source, i).map_err(|_| checker::diagnostic_at_offset(filename, source, start, "unterminated extern \"C\" block".to_string()))?;
+        for (name, sig) in parse_extern_block(&source[i + 1..close]).map_err(|error| checker::diagnostic_at_offset(filename, source, start, error))? {
+            if externs.insert(name.clone(), sig).is_some() { return Err(checker::diagnostic_at_offset(filename, source, start, format!("duplicate extern declaration of {name}"))); }
         }
         for slot in out.iter_mut().take(close + 1).skip(start) { *slot = b' '; }
         search_from = close + 1;
@@ -205,14 +215,18 @@ fn extract_extern_blocks(source: &str) -> Result<(HashMap<String, ExternSig>, St
 }
 
 fn blank_unsafe_markers(source: &str) -> Result<String, String> {
+    blank_unsafe_markers_named(source, "<input>")
+}
+
+pub(crate) fn blank_unsafe_markers_named(source: &str, filename: &str) -> Result<String, String> {
     let mut out: Vec<u8> = source.as_bytes().to_vec();
     let mut search_from = 0usize;
     while let Some(start) = find_word_from(source, "unsafe", search_from) {
         let b = source.as_bytes();
         let mut i = start + "unsafe".len();
         while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
-        if i >= b.len() || b[i] != b'{' { return Err("`unsafe` must be followed by a { ... } block".into()); }
-        let close = match_brace(source, i).map_err(|_| "unterminated unsafe block".to_string())?;
+        if i >= b.len() || b[i] != b'{' { return Err(checker::diagnostic_at_offset(filename, source, start, "`unsafe` must be followed by a { ... } block".into())); }
+        let close = match_brace(source, i).map_err(|_| checker::diagnostic_at_offset(filename, source, start, "unterminated unsafe block".to_string()))?;
         for slot in out.iter_mut().take(start + "unsafe".len()).skip(start) { *slot = b' '; }
         out[i] = b' ';
         out[close] = b' ';
@@ -225,7 +239,19 @@ fn blank_unsafe_markers(source: &str) -> Result<String, String> {
 // harmless TypeScript block so type checking still covers deferred code; the
 // Nexa parser/code generator preserve the actual function-exit semantics.
 fn blank_defer_markers(source: &str) -> Result<String, String> {
-    Ok(source.replace("defer {", "if (true) {"))
+    let mut out = source.as_bytes().to_vec();
+    let mut search_from = 0usize;
+    while let Some(start) = find_word_from(source, "defer", search_from) {
+        let mut brace = start + "defer".len();
+        while brace < source.len() && source.as_bytes()[brace].is_ascii_whitespace() { brace += 1; }
+        if brace < source.len() && source.as_bytes()[brace] == b'{' {
+            out[start..start + "defer".len()].fill(b' ');
+            search_from = brace + 1;
+        } else {
+            search_from = start + "defer".len();
+        }
+    }
+    String::from_utf8(out).map_err(|error| error.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -307,7 +333,20 @@ fn inject_global_init(functions: &mut Vec<Fun>, globals: &[GlobalDecl]) {
 fn ty_tag(ty: ir::IrType) -> String { match ty { ir::IrType::Number => "number".into(), ir::IrType::Boolean => "boolean".into(), ir::IrType::String => "string".into(), ir::IrType::Pointer => "Pointer".into(), ir::IrType::NumberArray => "numberArray".into(), ir::IrType::Float32Array => "f32Array".into(), ir::IrType::Float64Array => "f64Array".into(), ir::IrType::F32 => "f32".into(), ir::IrType::F64 => "f64".into(), ir::IrType::ClosureNumber => "closureNumber".into(), ir::IrType::Void => "void".into(), ir::IrType::Any => "any".into(), ir::IrType::TParam => "TParam".into(), ir::IrType::Class(name) => format!("class.{name}") } }
 
 fn main() { if let Err(e) = run() { eprintln!("nexa: {e}"); std::process::exit(1); } }
-fn strip_top_level_entry_call(source: &str) -> String { source.lines().filter(|line| line.trim() != "main();").collect::<Vec<_>>().join("\n") }
+fn strip_top_level_entry_call(source: &str) -> String {
+    let mut out = source.as_bytes().to_vec();
+    let mut start = 0;
+    for line in source.split_inclusive('\n') {
+        let end = start + line.len();
+        if line.trim() == "main();" {
+            for byte in out.iter_mut().take(end).skip(start) {
+                if *byte != b'\n' && *byte != b'\r' { *byte = b' '; }
+            }
+        }
+        start = end;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+}
 
 fn parse_nexa(source: &str) -> Result<(Vec<ClassDecl>, Vec<InterfaceDecl>, Vec<Fun>, Vec<GlobalDecl>), String> {
     let (externs, clean) = extract_extern_blocks(source)?;
@@ -320,7 +359,9 @@ fn parse_nexa_with_externs(source: &str, externs: &HashMap<String, ExternSig>) -
 
 fn parse_nexa_with_externs_and_ns(source: &str, externs: &HashMap<String, ExternSig>, namespaces: &HashMap<String, HashSet<String>>) -> Result<(Vec<ClassDecl>, Vec<InterfaceDecl>, Vec<Fun>, Vec<GlobalDecl>), String> {
     let lowered_src = strip_top_level_entry_call(source);
-    let mut p = Parser { t: lex(&lowered_src)?, p: 0, unsafe_depth: 0, extern_names: externs.keys().cloned().collect(), scope_type_param: None, obj_lit_index: 0, namespaces: namespaces.clone() };
+    let (tokens, positions) = parser::lex_with_positions(&lowered_src).map_err(|(offset, error)| checker::diagnostic_at_current_offset(offset, error))?;
+    let mut p = Parser { t: tokens, positions, p: 0, unsafe_depth: 0, extern_names: externs.keys().cloned().collect(), scope_type_param: None, obj_lit_index: 0, namespaces: namespaces.clone() };
+    let result = (|| {
     let mut classes = Vec::new();
     let mut interfaces = Vec::new();
     let mut functions = Vec::new();
@@ -442,6 +483,8 @@ fn parse_nexa_with_externs_and_ns(source: &str, externs: &HashMap<String, Extern
         }
     }
     Ok((classes, interfaces, functions, globals))
+    })();
+    result.map_err(|error| checker::diagnostic_at_current_offset(p.current_offset(), error))
 }
 
 fn monomorphize(functions: Vec<Fun>) -> Result<Vec<Fun>, String> {
@@ -577,11 +620,15 @@ fn run() -> Result<(), String> {
     let source = raw.iter().find(|x| !x.starts_with('-') && *x != "build").ok_or_else(|| "missing TypeScript source file".to_string())?.clone();
     let out = raw.iter().position(|x| x == "-o").and_then(|i| raw.get(i + 1)).cloned().unwrap_or_else(|| "a.out".into());
     let flat = modules::resolve_and_flatten(Path::new(&source))?;
-    let (externs, clean) = extract_extern_blocks(&flat.code)?;
-    let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean)?)?;
-    let module = parse_swc_module(&swc_src, &source)?;
-    check_module_with_externs(&module, &externs, &flat.namespaces)?;
-    let (classes, interfaces, functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
+    let (externs, clean) = extract_extern_blocks_named(&flat.code, &source)?;
+    let swc_src = blank_defer_markers(&blank_unsafe_markers_named(&clean, &source)?)?;
+    let (module, flat_base) = parse_swc_module_with_base(&swc_src, &source)?;
+    checker::set_diagnostic_sources(flat.diagnostic_sources.iter().map(|(filename, source, offset)| {
+        (filename.clone(), source.clone(), flat_base.saturating_add(*offset as u32))
+    }).collect());
+    let inferred_returns = check_module_with_externs(&module, &externs, &flat.namespaces)?;
+    let (classes, interfaces, mut functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
+    apply_inferred_return_types(&mut functions, &inferred_returns);
     let mut functions = monomorphize(functions)?;
     inject_global_init(&mut functions, &globals);
     let ir = ir::lower_program(&functions);
@@ -599,12 +646,20 @@ fn run() -> Result<(), String> {
     fs::write(&runtime_path, EMBEDDED_RUNTIME_C).map_err(|e| format!("cannot materialize embedded runtime: {e}"))?;
     let mut gcc = Command::new("gcc");
     gcc.arg(&objpath).arg(&runtime_path);
-    if debug { gcc.arg("-g"); }
+    if debug { gcc.arg("-g").arg("-DNEXA_RC_DEBUG"); }
     gcc.args(["-o", &out]);
     let status = gcc.status().map_err(|e| e.to_string())?;
     if !status.success() { return Err("link failed".into()); }
     println!("built {out}{}", if debug { " (debug symbols enabled; source-line DWARF pending)" } else { "" });
     Ok(())
+}
+
+fn apply_inferred_return_types(functions: &mut [Fun], inferred: &HashMap<String, Ty>) {
+    for function in functions {
+        if let Some(ty) = inferred.get(&function.name) {
+            function.return_type = ir::ty_to_ir(*ty);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -641,6 +696,313 @@ mod safety_tests {
             .expect_err("the checker must reject an unsupported optional-chain AST");
         assert!(error.contains("unsupported expression"), "unexpected checker error: {error}");
         assert!(parse_typescript(source, "optional-chaining.ts").is_err());
+    }
+
+    #[test]
+    fn checker_and_parser_errors_include_file_line_and_column() {
+        let source = "function main(): number {\n  let value: number = \"oops\";\n  return 0;\n}\n";
+        let error = parse_typescript(source, "main.ts").expect_err("string initializer must fail number checking");
+        assert!(error.starts_with("main.ts:2:3: error: "), "expected location at the declaration on line 2, got: {error}");
+        let dir = scratch_dir("located_type_error");
+        let entry = write_module(&dir, "main.ts", source);
+        let cli_error = build_error(&entry).expect_err("the normal build pipeline must preserve checker locations");
+        assert!(cli_error.contains("main.ts:2:3: error: "), "build pipeline lost the source location: {cli_error}");
+
+        let imported = write_module(&dir, "lib.ts", "export function broken(): number {\n  let value: number = \"oops\";\n  return 0;\n}\n");
+        let imported_entry = write_module(&dir, "uses-lib.ts", "import { broken } from \"./lib.ts\";\nfunction main(): number { return broken(); }\n");
+        let imported_error = build_error(&imported_entry).expect_err("an imported module's checker error must be rejected");
+        assert!(imported_error.contains("lib.ts:2:3: error: "), "imported checker error points to the wrong file or location: {imported_error}");
+        let _ = imported;
+
+        let missing_import = write_module(&dir, "missing-import.ts", "import { value } from \"./absent.ts\";\nfunction main(): number { return 0; }\n");
+        let missing_error = build_error(&missing_import).expect_err("a missing imported module must fail");
+        assert!(missing_error.contains("missing-import.ts:1:1: error: cannot read module"), "missing-module error lost its import location: {missing_error}");
+
+        let syntax_error = parse_typescript("function main(): number {\n  let value: = 3;\n  return 0;\n}\n", "broken.ts")
+            .expect_err("malformed TypeScript must produce a syntax diagnostic");
+        assert!(syntax_error.starts_with("broken.ts:2:"), "expected a source location for parser errors, got: {syntax_error}");
+        assert!(syntax_error.contains(": error: TypeScript syntax error:"), "unexpected parser diagnostic: {syntax_error}");
+
+        let extern_error = parse_typescript("function main(): number {\n  return 0;\n}\nextern \"C++\" { function f(): number; }\n", "extern.ts")
+            .expect_err("unsupported extern ABI must be rejected");
+        assert!(extern_error.starts_with("extern.ts:4:1: error: "), "expected extern location, got: {extern_error}");
+
+        let unsafe_error = parse_typescript("function main(): number {\n  unsafe value;\n  return 0;\n}\n", "unsafe.ts")
+            .expect_err("unsafe marker without a block must be rejected");
+        assert!(unsafe_error.starts_with("unsafe.ts:2:3: error: "), "expected unsafe location, got: {unsafe_error}");
+
+        let custom_parser_source = "function main(): number { return 0; }\n@\n";
+        checker::set_diagnostic_source("custom-parser.ts", custom_parser_source, 0);
+        let custom_parser_error = parse_nexa_with_externs_and_ns(custom_parser_source, &HashMap::new(), &HashMap::new())
+            .expect_err("the Nexa lexer must reject unsupported characters");
+        assert!(custom_parser_error.starts_with("custom-parser.ts:2:1: error: "), "custom parser diagnostic lost its token location: {custom_parser_error}");
+
+        let parser_entry = write_module(&dir, "parser.ts", "function main(): number {\n  return 0\n}\n");
+        let parser_error = build_error(&parser_entry).expect_err("the Nexa parser requires explicit statement terminators");
+        assert!(parser_error.contains("parser.ts:3:1: error: expected ;"), "custom parser error lost its source location: {parser_error}");
+
+        let top_level_call = write_module(&dir, "top-level-call.ts", "let a: f64 = 2.06666666;\nstd.log(a);\n");
+        let top_level_error = build_error(&top_level_call).expect_err("executable statements belong inside main");
+        assert!(top_level_error.contains("top-level-call.ts:2:1: error: expected function"), "top-level parser error should point to the start of the statement: {top_level_error}");
+    }
+
+    #[test]
+    fn inferred_scalar_class_and_pointer_returns_execute() {
+        let dir = scratch_dir("inferred_return_values");
+        let entry = write_module(&dir, "main.ts", r#"
+            class Pair { x: number; constructor(x: number) { this.x = x; } }
+            function giveNumber(x: number) { return x + 2; }
+            function giveString(x: string) { return x; }
+            function giveBoolean(x: boolean) { return x; }
+            function giveFloat(x: f64) { return x; }
+            function givePair(x: number) { return new Pair(x); }
+            function givePointer(x: Pointer) { return x; }
+            function nothing() { }
+            function main(): number {
+                console.log(giveNumber(3));
+                console.log(giveString("ok"));
+                console.log(giveBoolean(true));
+                console.log(giveFloat(2.5));
+                let pair: Pair = givePair(9);
+                console.log(pair.x);
+                nothing();
+                return 0;
+            }
+        "#);
+        assert_eq!(build_and_run(&entry).expect("inferred return types should compile"), "5\nok\ntrue\n2.5\n9\n");
+    }
+
+    #[test]
+    fn inference_rejects_mismatches_recursion_and_fallthrough() {
+        let cases = [
+            ("function f() { if (true) { return 1; } return \"x\"; }", "return types disagree"),
+            ("function f() { if (true) { return 1; } return 2.5 as f64; }", "return types disagree"),
+            ("function f() { if (true) { return; } return 1; }", "bare and value returns disagree"),
+            ("function f() { return f(); }", "cannot infer return type of ‘f’: recursive"),
+            ("function f() { return g(); } function g() { return f(); }", "cannot infer return type"),
+            ("function f(flag: boolean) { if (flag) { return 1; } }", "may reach its end without returning"),
+        ];
+        for (body, expected) in cases {
+            let source = format!("{body}\nfunction main(): number {{ return 0; }}\nmain();");
+            let error = parse_typescript(&source, "inference-error.ts").expect_err("invalid inference must be rejected");
+            assert!(error.contains(expected), "expected {expected:?}, got {error:?}");
+        }
+        let annotated_fallthrough = parse_typescript(
+            "function f(flag: boolean): number { if (flag) { return 1; } }",
+            "annotated-fallthrough.ts",
+        ).expect_err("annotated non-void fallthrough must not silently return zero");
+        assert!(annotated_fallthrough.contains("may reach its end without returning"));
+        assert!(parse_typescript(
+            "function f(): number { return f(); } function main(): number { return f(); }",
+            "annotated-recursion.ts",
+        ).is_ok());
+        let arrow_error = parse_typescript(
+            "function f(): () => number { return () => { return 1; }; }",
+            "unannotated-arrow.ts",
+        ).expect_err("arrow return annotations remain required");
+        assert!(arrow_error.contains("explicit return type for closures"));
+    }
+
+    #[test]
+    fn reachability_accepts_all_proven_non_fallthrough_paths() {
+        let source = r#"
+            extern "C" { function exit(code: number): void; }
+            function bothBranches(flag: boolean) {
+              if (flag) { return 1; } else { return 2; }
+            }
+            function httpServer(flag: boolean) {
+              while (true) {
+                if (flag) { return 3; }
+              }
+            }
+            function nestedLoop(flag: boolean) {
+              while (true) {
+                { if (flag) { return 4; } else { return 5; } }
+              }
+            }
+            function earlyThenMore(flag: boolean) {
+              if (flag) { return 6; }
+              console.log(7);
+              return 8;
+            }
+            function exitsOrReturns(flag: boolean) {
+              if (flag) { return 9; }
+              unsafe { exit(0); }
+            }
+            function main(): number { return 0; }
+        "#;
+        assert!(parse_typescript(source, "reachability.ts").is_ok());
+
+        let conditional_loop = r#"
+            function mayFallThrough(flag: boolean) {
+                while (flag) { return 1; }
+            }
+            function main(): number { return 0; }
+        "#;
+        let error = parse_typescript(conditional_loop, "conditional-loop.ts")
+            .expect_err("a conditional loop may execute zero times");
+        assert!(error.contains("may reach its end without returning"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn inferred_later_calls_and_bare_return_are_supported() {
+        let dir = scratch_dir("inferred_later_call");
+        let entry = write_module(&dir, "main.ts", r#"
+            function main(): number { logLater(); console.log(later(4)); return 0; }
+            function later(n: number) { return n + 1; }
+            function logLater() { console.log("later"); }
+        "#);
+        assert_eq!(build_and_run(&entry).expect("later declaration should infer"), "later\n5\n");
+    }
+
+    #[test]
+    fn inferred_closure_return_integrates_with_reference_counts() {
+        let source = with_rc_extern(r#"
+            function makeCounter() {
+              let count: number = 0;
+              return (): number => { count = count + 1; return count; };
+            }
+            function useCounter(): number {
+              let counter = makeCounter();
+              return counter();
+            }
+            function main(): number {
+              std.log(useCounter());
+              std.log(unsafe { nexa_live_closure_envs() });
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run_prog_with_externs(&source, "rc_inferred_return"), "1\n0\n");
+    }
+
+    #[test]
+    fn inferred_void_main_keeps_zero_exit_code() {
+        let dir = scratch_dir("inferred_void_main");
+        let entry = write_module(&dir, "main.ts", "function main() { console.log(1); }");
+        assert_eq!(build_and_run(&entry).expect("void main should run with success status"), "1\n");
+    }
+
+    #[test]
+    fn inferred_export_is_shared_by_direct_and_namespace_import_calls() {
+        let dir = scratch_dir("inferred_export");
+        write_module(&dir, "lib.ts", "export function plusOne(n: number) { return n + 1; }");
+        let entry = write_module(&dir, "main.ts", r#"
+            import { plusOne } from "./lib.ts";
+            import * as ns from "./lib.ts";
+            function main(): number {
+              console.log(plusOne(2));
+              console.log(ns.plusOne(4));
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run(&entry).expect("inferred export should resolve across imports"), "3\n5\n");
+    }
+
+    #[test]
+    fn object_literal_return_without_target_type_is_rejected() {
+        let err = parse_typescript(
+            "function f() { return { x: 1 }; } function main(): number { return 0; }",
+            "object-return.ts",
+        ).expect_err("untyped object-literal returns have no concrete inferred type");
+        assert!(err.contains("object literals are supported only"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn inferred_signature_is_available_to_funcptr_and_extern_callback_checks() {
+        let source = r#"
+            extern "C" { function register_callback(callback: Pointer): void; }
+            function callback(n: number) { return n + 1; }
+            function main(): number {
+              unsafe { register_callback(std.funcPtr("callback")); }
+              return 0;
+            }
+        "#;
+        let (externs, clean) = extract_extern_blocks(source).unwrap();
+        let module = parse_swc_module(&blank_unsafe_markers(&clean).unwrap(), "funcptr-inferred.ts").unwrap();
+        let inferred = check_module_with_externs(&module, &externs, &HashMap::new()).unwrap();
+        assert_eq!(inferred.get("callback"), Some(&Ty::Number));
+        let run_source = r#"
+            function callback(n: number) { return n + 1; }
+            function acceptCallback(callback: Pointer): number { return 0; }
+            function main(): number {
+              let ptr: Pointer = std.funcPtr("callback");
+              return acceptCallback(ptr);
+            }
+        "#;
+        let dir = scratch_dir("inferred_funcptr");
+        let entry = write_module(&dir, "main.ts", run_source);
+        assert_eq!(build_and_run(&entry).expect("funcPtr must use the inferred native signature"), "");
+    }
+
+    #[test]
+    fn inferred_return_is_written_into_lowering_signature() {
+        fn ir_for(src: &str) -> String {
+            let (externs, clean) = extract_extern_blocks(src).unwrap();
+            let module = parse_swc_module(&clean, "ir-equivalence.ts").unwrap();
+            let inferred = check_module_with_externs(&module, &externs, &HashMap::new()).unwrap();
+            let (_, _, mut functions, _globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &HashMap::new()).unwrap();
+            apply_inferred_return_types(&mut functions, &inferred);
+            let functions = monomorphize(functions).unwrap();
+            ir::lower_program(&functions).to_string()
+        }
+        let inferred = "function value() { return 7; } function main(): number { console.log(value()); return 0; }";
+        let explicit = "function value(): number { return 7; } function main(): number { console.log(value()); return 0; }";
+        assert_eq!(ir_for(inferred), ir_for(explicit));
+        let dir = scratch_dir("inference_equivalence");
+        let inferred_path = write_module(&dir, "inferred.ts", inferred);
+        let explicit_path = write_module(&dir, "explicit.ts", explicit);
+        assert_eq!(build_and_run(&inferred_path).unwrap(), build_and_run(&explicit_path).unwrap());
+
+        let inferred_all = r#"
+            class Item { value: number; constructor(value: number) { this.value = value; } }
+            function numberValue() { return 7; }
+            function stringValue() { return "text"; }
+            function booleanValue() { return true; }
+            function floatValue(x: f64) { return x; }
+            function classValue(x: number) { return new Item(x); }
+            function pointerValue(x: Pointer) { return x; }
+            function closureValue() { let count: number = 0; return (): number => { count = count + 1; return count; }; }
+            function nothing() { }
+            function main(): number {
+              console.log(numberValue());
+              console.log(stringValue());
+              console.log(booleanValue());
+              console.log(floatValue(2.5));
+              let item: Item = classValue(9);
+              console.log(item.value);
+              let closure = closureValue();
+              console.log(closure());
+              nothing();
+              return 0;
+            }
+        "#;
+        let explicit_all = r#"
+            class Item { value: number; constructor(value: number) { this.value = value; } }
+            function numberValue(): number { return 7; }
+            function stringValue(): string { return "text"; }
+            function booleanValue(): boolean { return true; }
+            function floatValue(x: f64): f64 { return x; }
+            function classValue(x: number): Item { return new Item(x); }
+            function pointerValue(x: Pointer): Pointer { return x; }
+            function closureValue(): () => number { let count: number = 0; return (): number => { count = count + 1; return count; }; }
+            function nothing(): void { }
+            function main(): number {
+              console.log(numberValue());
+              console.log(stringValue());
+              console.log(booleanValue());
+              console.log(floatValue(2.5));
+              let item: Item = classValue(9);
+              console.log(item.value);
+              let closure = closureValue();
+              console.log(closure());
+              nothing();
+              return 0;
+            }
+        "#;
+        assert_eq!(ir_for(inferred_all), ir_for(explicit_all));
+        let inferred_all_path = write_module(&dir, "all-inferred.ts", inferred_all);
+        let explicit_all_path = write_module(&dir, "all-explicit.ts", explicit_all);
+        assert_eq!(build_and_run(&inferred_all_path).unwrap(), build_and_run(&explicit_all_path).unwrap());
     }
 
     #[test]
@@ -749,14 +1111,19 @@ mod safety_tests {
         String::from_utf8_lossy(&output.stdout).to_string()
     }
 
-    fn build_and_run_prog_with_externs(source: &str, tag: &str) -> String {
+    fn compile_prog_with_externs(source: &str, tag: &str) -> String {
+        compile_prog_with_externs_asan(source, tag, false)
+    }
+
+    fn compile_prog_with_externs_asan(source: &str, tag: &str, address_sanitizer: bool) -> String {
         let (externs, clean) = extract_extern_blocks(source).expect("extract externs");
         let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean).expect("blank unsafe markers"))
             .expect("blank defer markers");
         let module = parse_swc_module(&swc_src, &format!("{tag}.ts")).expect("SWC parse");
-        check_module_with_externs(&module, &externs, &HashMap::new()).expect("type check");
-        let (classes, interfaces, functions, _globals) =
+        let inferred_returns = check_module_with_externs(&module, &externs, &HashMap::new()).expect("type check");
+        let (classes, interfaces, mut functions, _globals) =
             parse_nexa_with_externs(&clean, &externs).expect("parse Nexa");
+        apply_inferred_return_types(&mut functions, &inferred_returns);
         let mut c = Compiler::new().expect("compiler init");
         c.register_class_layouts(&classes).expect("class layouts");
         c.register_interface_layouts(&interfaces).expect("interface layouts");
@@ -765,11 +1132,40 @@ mod safety_tests {
         let objpath = format!("/tmp/nexa_test_{tag}.o");
         fs::write(&objpath, c.m.finish().emit().expect("object emit")).expect("write object");
         let exe = format!("/tmp/nexa_test_{tag}");
-        let status = Command::new("gcc").args([&objpath, "runtime.c", "-o", &exe]).status().unwrap();
+        let mut gcc = Command::new("gcc");
+        gcc.args(["-DNEXA_RC_DEBUG", "-DNEXA_TESTING"]);
+        if address_sanitizer { gcc.arg("-fsanitize=address"); }
+        let status = gcc.args([&objpath, "runtime.c", "-o", &exe]).status().unwrap();
         assert!(status.success(), "gcc link failed");
+        exe
+    }
+
+    fn build_and_run_prog_with_externs(source: &str, tag: &str) -> String {
+        let exe = compile_prog_with_externs(source, tag);
         let output = Command::new(exe).output().unwrap();
         assert!(output.status.success(), "program failed: {}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn build_and_run_prog_with_externs_asan(source: &str, tag: &str) -> String {
+        let exe = compile_prog_with_externs_asan(source, tag, true);
+        let output = Command::new(exe).env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1").output().unwrap();
+        assert!(output.status.success(), "ASan program failed: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn gcc_address_sanitizer_available() -> bool {
+        let dir = scratch_dir("asan_probe");
+        let source = dir.join("probe.c");
+        let executable = dir.join("probe");
+        fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+        Command::new("gcc")
+            .arg("-fsanitize=address")
+            .arg(&source)
+            .arg("-o")
+            .arg(executable)
+            .output()
+            .is_ok_and(|output| output.status.success())
     }
 
     const RC_COUNTER_EXTERN: &str = r#"
@@ -788,7 +1184,7 @@ mod safety_tests {
         let source = with_rc_extern(r#"
             function makeCounter(): () => number {
               let count: number = 0;
-              return () => { count = count + 1; return count; };
+              return (): number => { count = count + 1; return count; };
             }
             function useCounter(): number {
               let c = makeCounter();
@@ -812,11 +1208,107 @@ mod safety_tests {
     }
 
     #[test]
+    fn closure_rc_stress_reassignment_returns_live_counts_to_zero() {
+        let source = with_rc_extern(r#"
+            function makeCounter(): () => number {
+              let count: number = 0;
+              return (): number => { count = count + 1; return count; };
+            }
+            function churn(): number {
+              let c = makeCounter();
+              let i: number = 0;
+              while (i < 1000) {
+                c = makeCounter();
+                i = i + 1;
+              }
+              return 0;
+            }
+            function main(): number {
+              churn();
+              std.log(unsafe { nexa_live_closure_envs() });
+              std.log(unsafe { nexa_live_capture_cells() });
+              return 0;
+            }
+        "#);
+        let output = if gcc_address_sanitizer_available() {
+            build_and_run_prog_with_externs_asan(&source, "rc_stress_asan")
+        } else {
+            eprintln!("GCC AddressSanitizer runtime is unavailable; running RC stress without ASan");
+            build_and_run_prog_with_externs(&source, "rc_stress")
+        };
+        assert_eq!(output, "0\n0\n");
+    }
+
+    #[test]
+    fn rc_allocation_failures_exit_with_specific_diagnostics() {
+        for (fail_after, allocation, tag) in [
+            (0, "mutable capture cell", "rc_oom_cell"),
+            (1, "closure environment", "rc_oom_env"),
+            (2, "closure object", "rc_oom_closure"),
+        ] {
+            let source = format!(r#"
+                extern "C" {{
+                  function nexa_test_fail_alloc_after(successful_allocations: number): void;
+                }}
+                function makeCounter(): () => number {{
+                  let count: number = 0;
+                  return (): number => {{ count = count + 1; return count; }};
+                }}
+                function main(): number {{
+                  unsafe {{ nexa_test_fail_alloc_after({fail_after}); }}
+                  let c = makeCounter();
+                  std.log(c());
+                  return 0;
+                }}
+            "#);
+            let exe = compile_prog_with_externs(&source, tag);
+            let output = Command::new(exe).output().unwrap();
+            assert_eq!(output.status.code(), Some(70), "allocation failure should exit with status 70");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(&format!("nexa: out of memory allocating {allocation}")), "unexpected allocation diagnostic: {stderr}");
+        }
+    }
+
+    #[test]
+    fn rc_debug_registry_detects_double_decrement() {
+        let dir = scratch_dir("rc_double_decrement");
+        let source = dir.join("double_decrement.c");
+        let executable = dir.join("double_decrement");
+        fs::write(&source, r#"
+            #include <stdint.h>
+            #include <sys/resource.h>
+            int64_t nexa_env_new(int64_t, int64_t);
+            void nexa_rc_dec(int64_t);
+            int main(void) {
+                struct rlimit no_core = {0, 0};
+                setrlimit(RLIMIT_CORE, &no_core);
+                int64_t env = nexa_env_new(0, 0);
+                nexa_rc_dec(env);
+                nexa_rc_dec(env);
+                return 0;
+            }
+        "#).unwrap();
+        let status = Command::new("gcc")
+            .arg("-DNEXA_RC_DEBUG")
+            .arg(&source)
+            .arg("runtime.c")
+            .arg("-o")
+            .arg(&executable)
+            .status()
+            .unwrap();
+        assert!(status.success(), "C RC diagnostic test failed to compile");
+        let output = Command::new(executable).output().unwrap();
+        assert!(!output.status.success(), "a second decrement of a freed env must be diagnosed");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid or already-released Nexa RC pointer"), "missing double-decrement diagnostic: {stderr}");
+    }
+
+    #[test]
     fn returned_closure_outlives_creator() {
         let source = with_rc_extern(r#"
             function makeCounter(): () => number {
               let count: number = 0;
-              return () => { count = count + 1; return count; };
+              return (): number => { count = count + 1; return count; };
             }
             function main(): number {
               let counter = makeCounter();
@@ -833,7 +1325,7 @@ mod safety_tests {
         let source = with_rc_extern(r#"
             function makeCounter(): () => number {
               let count: number = 0;
-              return () => { count = count + 1; return count; };
+              return (): number => { count = count + 1; return count; };
             }
             function early(flag: boolean): number {
               let c = makeCounter();
@@ -856,7 +1348,7 @@ mod safety_tests {
         let source = with_rc_extern(r#"
             function makeCounter(): () => number {
               let count: number = 0;
-              return () => { count = count + 1; return count; };
+              return (): number => { count = count + 1; return count; };
             }
             function main(): number {
               std.log(makeCounter()());
@@ -873,7 +1365,7 @@ mod safety_tests {
         let source = with_rc_extern(r#"
             function makeCounter(): () => number {
               let count: number = 0;
-              return () => { count = count + 1; return count; };
+              return (): number => { count = count + 1; return count; };
             }
             function main(): number {
               let c = makeCounter();
@@ -892,7 +1384,7 @@ mod safety_tests {
         let source = with_rc_extern(r#"
             function makeCounter(): () => number {
               let count: number = 0;
-              return () => { count = count + 1; return count; };
+              return (): number => { count = count + 1; return count; };
             }
             function copyAndReturn(): () => number {
               let a = makeCounter();
@@ -918,10 +1410,10 @@ mod safety_tests {
         let source = with_rc_extern(r#"
             function makeCounter(): () => number {
               let count: number = 0;
-              return () => { count = count + 1; return count; };
+              return (): number => { count = count + 1; return count; };
             }
             function makeOuter(): () => number {
-              return () => {
+              return (): number => {
                 let inner = makeCounter();
                 std.log(inner());
               };
@@ -941,7 +1433,7 @@ mod safety_tests {
         let source = with_rc_extern(r#"
             function makeCounter(): () => number {
               let count: number = 0;
-              return () => { count = count + 1; return count; };
+              return (): number => { count = count + 1; return count; };
             }
             function replaceBeforeExit(): () => number {
               let c = makeCounter();
@@ -1009,6 +1501,43 @@ mod safety_tests {
         let output = Command::new(format!("/tmp/nexa_test_{tag}")).output().unwrap();
         assert!(output.status.success(), "program must exit cleanly");
         String::from_utf8_lossy(&output.stdout).to_string()
+    }
+
+    fn build_and_run_with_c(entry: &std::path::Path, c_source: &str) -> Result<String, String> {
+        let flat = crate::modules::resolve_and_flatten(entry)?;
+        let (externs, clean) = extract_extern_blocks(&flat.code)?;
+        let swc_src = blank_unsafe_markers(&clean)?;
+        let filename = entry.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let (module, flat_base) = parse_swc_module_with_base(&swc_src, &filename)?;
+        checker::set_diagnostic_sources(flat.diagnostic_sources.iter().map(|(filename, source, offset)| {
+            (filename.clone(), source.clone(), flat_base.saturating_add(*offset as u32))
+        }).collect());
+        let inferred = check_module_with_externs(&module, &externs, &flat.namespaces)?;
+        let (classes, interfaces, mut functions, globals) =
+            parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
+        apply_inferred_return_types(&mut functions, &inferred);
+        let mut functions = monomorphize(functions)?;
+        inject_global_init(&mut functions, &globals);
+        let mut compiler = Compiler::new().map_err(|error| error.to_string())?;
+        compiler.register_class_layouts(&classes)?;
+        compiler.register_interface_layouts(&interfaces)?;
+        compiler.declare_externs(&externs)?;
+        compiler.compile(&classes, &functions, &globals)?;
+
+        let temp = BuildTempDir::new()?;
+        let object = temp.path.join("program.o");
+        let helper = temp.path.join("helpers.c");
+        let executable = temp.path.join("program");
+        fs::write(&object, compiler.m.finish().emit().map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        fs::write(&helper, c_source).map_err(|error| error.to_string())?;
+        let status = Command::new("gcc")
+            .args([object.as_os_str(), std::ffi::OsStr::new("runtime.c"), helper.as_os_str(), std::ffi::OsStr::new("-pthread"), std::ffi::OsStr::new("-o"), executable.as_os_str()])
+            .status().map_err(|error| error.to_string())?;
+        if !status.success() { return Err("gcc link with C test helper failed".into()); }
+        let output = Command::new(executable).output().map_err(|error| error.to_string())?;
+        if !output.status.success() { return Err(format!("program failed: {}", String::from_utf8_lossy(&output.stderr))); }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
     #[test]
@@ -1548,6 +2077,103 @@ mod safety_tests {
     }
 
     #[test]
+    fn std_net_loopback_covers_socket_options_listen_accept_send_recv_and_close() {
+        let dir = scratch_dir("stdnet_full");
+        let entry = write_module(&dir, "main.ts", r#"
+            import * as net from "std/net";
+            import * as mem from "std/mem";
+            extern "C" {
+              function nexa_test_port(fd: number): number;
+              function nexa_test_start_client(port: number): number;
+              function nexa_test_join_client(): number;
+              function nexa_test_set_int(ptr: Pointer, value: number): void;
+            }
+
+            function main(): number {
+              let server: number = net.socket(2, 1, 0);
+              if (server < 0) { std.log(server); return 0; }
+              let option: Pointer = mem.alloc(4);
+              unsafe { nexa_test_set_int(option, 1); }
+              std.log(net.setSockOpt(server, 1, 2, option, 4));
+              mem.dealloc(option);
+
+              let address: Pointer = net.sockaddrIn(0, 0);
+              std.log(net.bind(server, address, 16));
+              mem.dealloc(address);
+              std.log(net.listen(server, 1));
+              let port: number = unsafe { nexa_test_port(server) };
+              unsafe { nexa_test_start_client(port); }
+
+              let client: number = net.accept(server);
+              let buffer: Pointer = mem.alloc(16);
+              let received: number = net.recv(client, buffer, 4, 0);
+              std.log(received);
+              std.log(std.fromCString(buffer, received));
+              let response: Pointer = std.toCString("pong");
+              std.log(net.send(client, response, 4, 0));
+              std.log(net.close(client));
+              std.log(net.close(server));
+              mem.dealloc(buffer);
+              std.log(unsafe { nexa_test_join_client() });
+              return 0;
+            }
+
+            main();
+        "#);
+        let helper = r#"
+            #include <arpa/inet.h>
+            #include <pthread.h>
+            #include <stdint.h>
+            #include <string.h>
+            #include <sys/socket.h>
+            #include <unistd.h>
+
+            static pthread_t client_thread;
+            static int client_result = -1;
+            static void *client_main(void *argument) {
+                int port = (int)(intptr_t)argument;
+                int fd = socket(AF_INET, SOCK_STREAM, 0);
+                if (fd < 0) return (void *)(intptr_t)-1;
+                struct sockaddr_in address = {0};
+                address.sin_family = AF_INET;
+                address.sin_port = htons((uint16_t)port);
+                address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) { close(fd); return (void *)(intptr_t)-2; }
+                if (send(fd, "ping", 4, 0) != 4) { close(fd); return (void *)(intptr_t)-3; }
+                char response[4];
+                if (recv(fd, response, sizeof(response), MSG_WAITALL) != 4 || memcmp(response, "pong", 4) != 0) { close(fd); return (void *)(intptr_t)-4; }
+                close(fd);
+                return 0;
+            }
+            int64_t nexa_test_port(int64_t raw_fd) {
+                struct sockaddr_in address;
+                socklen_t size = sizeof(address);
+                if (getsockname((int)raw_fd, (struct sockaddr *)&address, &size) != 0) return -1;
+                return (int64_t)ntohs(address.sin_port);
+            }
+            int64_t nexa_test_start_client(int64_t port) {
+                return (int64_t)pthread_create(&client_thread, NULL, client_main, (void *)(intptr_t)port);
+            }
+            int64_t nexa_test_join_client(void) {
+                void *result = NULL;
+                if (pthread_join(client_thread, &result) != 0) return -5;
+                client_result = (int)(intptr_t)result;
+                return client_result;
+            }
+            void nexa_test_set_int(int64_t raw_ptr, int64_t value) {
+                *(int *)(uintptr_t)raw_ptr = (int)value;
+            }
+        "#;
+        let output = build_and_run_with_c(&entry, helper).expect("std/net loopback exchange should compile and run");
+        let lines: Vec<&str> = output.lines().collect();
+        if lines.len() == 1 && lines[0].parse::<i64>().is_ok_and(|fd| fd < 0) {
+            eprintln!("skipping full std/net loopback assertions: socket() is unavailable in this environment");
+            return;
+        }
+        assert_eq!(lines, vec!["0", "0", "0", "4", "ping", "4", "0", "0", "0"]);
+    }
+
+    #[test]
     fn std_log_prints_negative_i64_values_without_string_heuristics() {
         let dir = scratch_dir("negative_log");
         let entry = write_module(&dir, "main.ts", r#"
@@ -1679,6 +2305,73 @@ mod safety_tests {
         let entry = write_module(&dir, "main.ts", source);
         let out = build_and_run(&entry).expect("std/mem program must compile and run");
         assert_eq!(out, "1\n", "std/mem alloc/dealloc acceptance output");
+    }
+
+    #[test]
+    fn std_fs_binary_and_text_helpers_and_monotonic_time() {
+        let dir = scratch_dir("std_fs_time");
+        let data_path = dir.join("payload.bin");
+        let text_path = dir.join("message.txt");
+        let missing_path = dir.join("missing.txt");
+        let source = format!(r#"
+            import * as fs from "std/fs";
+            import * as clock from "std/time";
+
+            function main(): number {{
+              let start: number = clock.nowMs();
+              let end: number = clock.nowMs();
+              if (end < start) {{ return 1; }}
+
+              let data: Pointer = std.toCString("abc");
+              let first: Buffer = new fs.Buffer(data, 3);
+              std.log(fs.writeFile("{}", first));
+              let suffixData: Pointer = std.toCString("d");
+              let suffix: Buffer = new fs.Buffer(suffixData, 1);
+              std.log(fs.appendFile("{}", suffix));
+              let bytes: Buffer = fs.readFile("{}");
+              std.log(bytes.length);
+              std.log(std.fromCString(bytes.data, bytes.length) == "abcd");
+              fs.freeBuffer(bytes);
+
+              std.log(fs.writeTextFile("{}", "hello"));
+              std.log(fs.appendTextFile("{}", " world"));
+              std.log(fs.exists("{}"));
+              std.log(fs.readTextFile("{}"));
+              std.log(fs.exists("{}"));
+              return 0;
+            }}
+
+            main();
+        "#, data_path.display(), data_path.display(), data_path.display(), text_path.display(), text_path.display(), text_path.display(), text_path.display(), missing_path.display());
+        let entry = write_module(&dir, "main.ts", &source);
+        assert_eq!(build_and_run(&entry).expect("std/fs and std/time should compile and run"),
+            "3\n1\n4\ntrue\n5\n6\ntrue\nhello world\nfalse\n");
+    }
+
+    #[test]
+    fn std_process_exec1_and_exec2_replace_child_process() {
+        let dir = scratch_dir("std_process_exec");
+        let exec1 = write_module(&dir, "exec1.ts", r#"
+            import * as proc from "std/process";
+            function main(): number {
+              let pid: number = proc.fork();
+              if (pid == 0) {
+                std.process.exec1("true");
+                return 99;
+              }
+              std.log(proc.wait(pid));
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run(&exec1).expect("exec1 child should replace itself with true"), "0\n");
+
+        let exec2 = write_module(&dir, "exec2.ts", r#"
+            function main(): number {
+              std.process.exec2("echo", "nexa-exec2-ok");
+              return 99;
+            }
+        "#);
+        assert_eq!(build_and_run(&exec2).expect("exec2 should replace the process with echo"), "nexa-exec2-ok\n");
     }
 
     #[test]
@@ -2484,7 +3177,7 @@ mod safety_tests {
         let source = r#"
             function main(): number {
               let counter = 0;
-              let f = () => { counter = counter + 1; return 0; };
+              let f = (): number => { counter = counter + 1; return 0; };
               let ptr = std.funcPtr("f");
               return 0;
             }
@@ -2546,8 +3239,9 @@ mod safety_tests {
         let swc_src = blank_unsafe_markers(&clean)?;
         let filename = entry.file_name().unwrap_or_default().to_string_lossy().to_string();
         let module = parse_swc_module(&swc_src, &filename)?;
-        check_module_with_externs(&module, &externs, &flat.namespaces)?;
-        let (classes, interfaces, functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
+        let inferred_returns = check_module_with_externs(&module, &externs, &flat.namespaces)?;
+        let (classes, interfaces, mut functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
+        apply_inferred_return_types(&mut functions, &inferred_returns);
         let mut functions = monomorphize(functions)?;
         inject_global_init(&mut functions, &globals);
         let mut c = Compiler::new().map_err(|e| e.to_string())?;
@@ -2570,9 +3264,13 @@ mod safety_tests {
         let (externs, clean) = extract_extern_blocks(&flat.code)?;
         let swc_src = blank_unsafe_markers(&clean)?;
         let filename = entry.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let module = parse_swc_module(&swc_src, &filename)?;
-        check_module_with_externs(&module, &externs, &flat.namespaces)?;
-        let (classes, interfaces, functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
+        let (module, flat_base) = parse_swc_module_with_base(&swc_src, &filename)?;
+        checker::set_diagnostic_sources(flat.diagnostic_sources.iter().map(|(filename, source, offset)| {
+            (filename.clone(), source.clone(), flat_base.saturating_add(*offset as u32))
+        }).collect());
+        let inferred_returns = check_module_with_externs(&module, &externs, &flat.namespaces)?;
+        let (classes, interfaces, mut functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
+        apply_inferred_return_types(&mut functions, &inferred_returns);
         let mut functions = monomorphize(functions)?;
         inject_global_init(&mut functions, &globals);
         let mut c = Compiler::new().map_err(|e| e.to_string())?;
@@ -2695,6 +3393,7 @@ mod safety_tests {
         "#);
         let err = build_error(&entry).unwrap_err();
         assert!(err.contains("circular import"), "cross-file global cycle must be caught by circular-import detection, got: {err}");
+        assert!(err.starts_with(&format!("{}/b.ts:2:13: error: ", dir.display())), "cycle should point at the import that closes it, got: {err}");
     }
 
     #[test]
@@ -2705,6 +3404,7 @@ mod safety_tests {
             function main(): number {
               let a: f64 = 1.5;
               let b: f64 = 2.25;
+              std.log(2.06666666);
               std.log(a + b);            // 3.75
               std.log(b - a);            // 0.75
               std.log(a * b);            // 3.375
@@ -2719,7 +3419,7 @@ mod safety_tests {
             main();
         "#;
         let out = build_and_run_prog(source, "f64_arith");
-        assert_eq!(out.lines().collect::<Vec<_>>(), vec!["3.75", "0.75", "3.375", "1.5", "2.5", "4", "true", "true", "false"]);
+        assert_eq!(out.lines().collect::<Vec<_>>(), vec!["2.06666666", "3.75", "0.75", "3.375", "1.5", "2.5", "4", "true", "true", "false"]);
     }
 
     #[test]

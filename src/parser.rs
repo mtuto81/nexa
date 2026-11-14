@@ -7,16 +7,24 @@ use crate::{Expr, Fun, Stmt, leak_str};
 pub enum Tok { Id(String), Num(i64), FNum(f64), Str(Vec<u8>), True, False, Plus, Minus, Star, Slash, Percent, Eq, EqEq, NotEq, Lt, Le, Gt, Ge, Bang, And, Or, Colon, Dot, Arrow, LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Semi, Eof }
 
 pub fn lex(s: &str) -> Result<Vec<Tok>, String> {
-    let mut out = Vec::new(); let b = s.as_bytes(); let mut i = 0;
+    lex_with_positions(s).map(|(tokens, _)| tokens).map_err(|(_, error)| error)
+}
+
+pub fn lex_with_positions(s: &str) -> Result<(Vec<Tok>, Vec<usize>), (usize, String)> {
+    let mut out = Vec::new();
+    let mut positions = Vec::new();
+    macro_rules! emit { ($token:expr, $start:expr) => {{ out.push($token); positions.push($start); }} }
+    let b = s.as_bytes(); let mut i = 0;
     while i < b.len() {
         if b[i].is_ascii_whitespace() { i += 1; continue; }
         if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' { while i < b.len() && b[i] != b'\n' { i += 1; } continue; }
+        let start = i;
         if i + 1 < b.len() {
-            if i + 3 <= b.len() && &s[i..i + 3] == "===" { out.push(Tok::EqEq); i += 3; continue; }
-            if &s[i..i + 2] == "=>" { out.push(Tok::Arrow); i += 2; continue; }
+            if i + 3 <= b.len() && &s[i..i + 3] == "===" { emit!(Tok::EqEq, start); i += 3; continue; }
+            if &s[i..i + 2] == "=>" { emit!(Tok::Arrow, start); i += 2; continue; }
             let two = &s[i..i + 2];
             let t = match two { "==" => Some(Tok::EqEq), "!=" => Some(Tok::NotEq), "<=" => Some(Tok::Le), ">=" => Some(Tok::Ge), "&&" => Some(Tok::And), "||" => Some(Tok::Or), _ => None };
-            if let Some(t) = t { out.push(t); i += 2; continue; }
+            if let Some(t) = t { emit!(t, start); i += 2; continue; }
         }
         match b[i] {
             b'0'..=b'9' => {
@@ -39,28 +47,31 @@ pub fn lex(s: &str) -> Result<Vec<Tok>, String> {
                     }
                 }
                 if is_float {
-                    out.push(Tok::FNum(s[j..i].parse().map_err(|_| format!("invalid float literal `{}`", &s[j..i]))?));
+                    let value = s[j..i].parse().map_err(|_| (j, format!("invalid float literal `{}`", &s[j..i])))?;
+                    emit!(Tok::FNum(value), j);
                 } else {
-                    out.push(Tok::Num(s[j..i].parse().unwrap()));
+                    let value = s[j..i].parse().unwrap();
+                    emit!(Tok::Num(value), j);
                 }
             }
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => { let j = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; } out.push(match &s[j..i] { "true" => Tok::True, "false" => Tok::False, x => Tok::Id(x.into()) }); }
-            b'"' => { i += 1; let mut raw: Vec<u8> = Vec::new(); loop { if i >= b.len() { return Err("unterminated string".into()); } if b[i] == b'"' { i += 1; break; } if b[i] == b'\\' { i += 1; if i >= b.len() { return Err("unterminated escape sequence".into()); } match b[i] { b'n' => { raw.push(b'\n'); i += 1; } b'r' => { raw.push(b'\r'); i += 1; } b't' => { raw.push(b'\t'); i += 1; } b'\\' => { raw.push(b'\\'); i += 1; } b'"' => { raw.push(b'"'); i += 1; } b'x' => { i += 1; if i + 2 > b.len() { return Err("bad \\x escape".into()); } let hex = |c: u8| -> Option<u8> { match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None } }; if let (Some(hi), Some(lo)) = (hex(b[i]), hex(b[i + 1])) { raw.push(hi * 16 + lo); i += 2; } else { return Err("bad hex digit in \\x escape".into()); } } other => return Err(format!("unsupported escape sequence \\{}", other as char)), } } else { raw.push(b[i]); i += 1; } } out.push(Tok::Str(raw)); }
-            b'+' => { out.push(Tok::Plus); i += 1; } b'-' => { out.push(Tok::Minus); i += 1; } b'*' => { out.push(Tok::Star); i += 1; } b'/' => { out.push(Tok::Slash); i += 1; } b'%' => { out.push(Tok::Percent); i += 1; }
-            b'=' => { out.push(Tok::Eq); i += 1; } b'!' => { out.push(Tok::Bang); i += 1; } b'<' => { out.push(Tok::Lt); i += 1; } b'>' => { out.push(Tok::Gt); i += 1; }
-            b':' => { out.push(Tok::Colon); i += 1; } b'.' => { out.push(Tok::Dot); i += 1; } b'(' => { out.push(Tok::LParen); i += 1; } b')' => { out.push(Tok::RParen); i += 1; }
-            b'{' => { out.push(Tok::LBrace); i += 1; } b'}' => { out.push(Tok::RBrace); i += 1; } b'[' => { out.push(Tok::LBracket); i += 1; } b']' => { out.push(Tok::RBracket); i += 1; } b',' => { out.push(Tok::Comma); i += 1; } b';' => { out.push(Tok::Semi); i += 1; }
-            _ => return Err(format!("unexpected character: {}", b[i] as char)),
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => { let j = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; } emit!(match &s[j..i] { "true" => Tok::True, "false" => Tok::False, x => Tok::Id(x.into()) }, j); }
+            b'"' => { i += 1; let mut raw: Vec<u8> = Vec::new(); loop { if i >= b.len() { return Err((start, "unterminated string".into())); } if b[i] == b'"' { i += 1; break; } if b[i] == b'\\' { i += 1; if i >= b.len() { return Err((start, "unterminated escape sequence".into())); } match b[i] { b'n' => { raw.push(b'\n'); i += 1; } b'r' => { raw.push(b'\r'); i += 1; } b't' => { raw.push(b'\t'); i += 1; } b'\\' => { raw.push(b'\\'); i += 1; } b'"' => { raw.push(b'"'); i += 1; } b'x' => { i += 1; if i + 2 > b.len() { return Err((start, "bad \\x escape".into())); } let hex = |c: u8| -> Option<u8> { match c { b'0'..=b'9' => Some(c - b'0'), b'a'..=b'f' => Some(c - b'a' + 10), b'A'..=b'F' => Some(c - b'A' + 10), _ => None } }; if let (Some(hi), Some(lo)) = (hex(b[i]), hex(b[i + 1])) { raw.push(hi * 16 + lo); i += 2; } else { return Err((i, "bad hex digit in \\x escape".into())); } } other => return Err((i, format!("unsupported escape sequence \\{}", other as char))), } } else { raw.push(b[i]); i += 1; } } emit!(Tok::Str(raw), start); }
+            b'+' => { emit!(Tok::Plus, start); i += 1; } b'-' => { emit!(Tok::Minus, start); i += 1; } b'*' => { emit!(Tok::Star, start); i += 1; } b'/' => { emit!(Tok::Slash, start); i += 1; } b'%' => { emit!(Tok::Percent, start); i += 1; }
+            b'=' => { emit!(Tok::Eq, start); i += 1; } b'!' => { emit!(Tok::Bang, start); i += 1; } b'<' => { emit!(Tok::Lt, start); i += 1; } b'>' => { emit!(Tok::Gt, start); i += 1; }
+            b':' => { emit!(Tok::Colon, start); i += 1; } b'.' => { emit!(Tok::Dot, start); i += 1; } b'(' => { emit!(Tok::LParen, start); i += 1; } b')' => { emit!(Tok::RParen, start); i += 1; }
+            b'{' => { emit!(Tok::LBrace, start); i += 1; } b'}' => { emit!(Tok::RBrace, start); i += 1; } b'[' => { emit!(Tok::LBracket, start); i += 1; } b']' => { emit!(Tok::RBracket, start); i += 1; } b',' => { emit!(Tok::Comma, start); i += 1; } b';' => { emit!(Tok::Semi, start); i += 1; }
+            _ => return Err((start, format!("unexpected character: {}", b[i] as char))),
         }
     }
-    out.push(Tok::Eof); Ok(out)
+    emit!(Tok::Eof, b.len()); Ok((out, positions))
 }
 
 pub fn resolve_ty_name(name: &str) -> Result<ir::IrType, String> { match name { "number" => Ok(ir::IrType::Number), "string" => Ok(ir::IrType::String), "boolean" => Ok(ir::IrType::Boolean), "Pointer" => Ok(ir::IrType::Pointer), other => Ok(ir::IrType::Class(leak_str(other))) } }
 
-pub struct Parser { pub t: Vec<Tok>, pub p: usize, pub unsafe_depth: usize, pub extern_names: HashSet<String>, pub scope_type_param: Option<String>, pub obj_lit_index: usize, pub namespaces: HashMap<String, HashSet<String>> }
+pub struct Parser { pub t: Vec<Tok>, pub positions: Vec<usize>, pub p: usize, pub unsafe_depth: usize, pub extern_names: HashSet<String>, pub scope_type_param: Option<String>, pub obj_lit_index: usize, pub namespaces: HashMap<String, HashSet<String>> }
 impl Parser {
     pub fn peek(&self) -> &Tok { &self.t[self.p] }
+    pub fn current_offset(&self) -> usize { self.positions.get(self.p).copied().unwrap_or_else(|| *self.positions.last().unwrap_or(&0)) }
     pub fn eat(&mut self) -> Tok { let x = self.t[self.p].clone(); self.p += 1; x }
     pub fn id(&mut self) -> Result<String, String> { match self.eat() { Tok::Id(x) => Ok(x), x => Err(format!("expected identifier, got {x:?}")) } }
     pub fn expect(&mut self, f: fn(&Tok) -> bool, msg: &str) -> Result<(), String> { if f(self.peek()) { self.eat(); Ok(()) } else { Err(msg.into()) } }
@@ -316,7 +327,7 @@ return Err(format!("namespace `{obj_name}` does not export `{field}` (exported: 
     pub fn block(&mut self) -> Result<Vec<Stmt>, String> { self.expect(|x| matches!(x, Tok::LBrace), "expected {")?; let mut b = Vec::new(); while !matches!(self.peek(), Tok::RBrace | Tok::Eof) { b.push(self.stmt()?); } self.expect(|x| matches!(x, Tok::RBrace), "expected }")?; Ok(b) }
     pub fn stmt(&mut self) -> Result<Stmt, String> { match self.peek() {
         Tok::Id(k) if k == "let" || k == "const" => { self.eat(); let n = self.id()?; let tp = self.scope_type_param.clone(); let annotation = self.annotation(tp.as_deref())?; self.expect(|x| matches!(x, Tok::Eq), "expected =")?; let e = self.expr()?; self.expect(|x| matches!(x, Tok::Semi), "expected ;")?; Ok(Stmt::Let(n, annotation, e)) }
-        Tok::Id(k) if k == "return" => { self.eat(); let e = self.expr()?; self.expect(|x| matches!(x, Tok::Semi), "expected ;")?; Ok(Stmt::Return(e)) }
+        Tok::Id(k) if k == "return" => { self.eat(); if matches!(self.peek(), Tok::Semi) { self.eat(); Ok(Stmt::Return(Expr::Num(0))) } else { let e = self.expr()?; self.expect(|x| matches!(x, Tok::Semi), "expected ;")?; Ok(Stmt::Return(e)) } }
         Tok::Id(k) if k == "if" => { self.eat(); self.expect(|x| matches!(x, Tok::LParen), "expected (")?; let c = self.expr()?; self.expect(|x| matches!(x, Tok::RParen), "expected )")?; let yes = self.block()?; let no = if matches!(self.peek(), Tok::Id(x) if x == "else") { self.eat(); if matches!(self.peek(), Tok::Id(x) if x == "if") { vec![self.stmt()?] } else { self.block()? } } else { Vec::new() }; Ok(Stmt::If(c, yes, no)) }
         Tok::Id(k) if k == "while" => { self.eat(); self.expect(|x| matches!(x, Tok::LParen), "expected (")?; let c = self.expr()?; self.expect(|x| matches!(x, Tok::RParen), "expected )")?; Ok(Stmt::While(c, self.block()?)) }
         Tok::Id(k) if k == "for" => { self.eat(); self.expect(|x| matches!(x, Tok::LParen), "expected (")?; if matches!(self.peek(), Tok::Id(x) if x == "let" || x == "const") { let is_const = matches!(self.peek(), Tok::Id(x) if x == "const"); self.eat(); let bname = self.id()?; let tp = self.scope_type_param.clone(); let annotation = self.annotation(tp.as_deref())?; if matches!(self.peek(), Tok::Id(x) if x == "of") { if !is_const { return Err("Nexa v1 for...of supports only `const` loop binders".into()); } self.eat(); let iter = self.expr()?; self.expect(|x| matches!(x, Tok::RParen), "expected )")?; return Ok(Stmt::ForOf(iter, bname, self.block()?)); } self.expect(|x| matches!(x, Tok::Eq), "expected =")?; let init_e = self.expr()?; self.expect(|x| matches!(x, Tok::Semi), "expected ;")?; let cond = self.expr()?; self.expect(|x| matches!(x, Tok::Semi), "expected ;")?; let update = { let n = self.id()?; self.expect(|x| matches!(x, Tok::Eq), "expected =")?; let e = self.expr()?; Stmt::Assign(n, e) }; self.expect(|x| matches!(x, Tok::RParen), "expected )")?; Ok(Stmt::For(Box::new(Stmt::Let(bname, annotation, init_e)), cond, Box::new(update), self.block()?)) } else { let init = { let e = self.expr()?; self.expect(|x| matches!(x, Tok::Semi), "expected ;")?; Stmt::Expr(e) }; let cond = self.expr()?; self.expect(|x| matches!(x, Tok::Semi), "expected ;")?; let update = { let n = self.id()?; self.expect(|x| matches!(x, Tok::Eq), "expected =")?; let e = self.expr()?; Stmt::Assign(n, e) }; self.expect(|x| matches!(x, Tok::RParen), "expected )")?; Ok(Stmt::For(Box::new(init), cond, Box::new(update), self.block()?)) } }
@@ -344,6 +355,6 @@ return Err(format!("namespace `{obj_name}` does not export `{field}` (exported: 
     fn class_decl(&mut self) -> Result<Fun, String> {
         Err("class declarations are handled at top level by parse_nexa".into())
     }
-    pub fn fun(&mut self) -> Result<Fun, String> { if self.id()? != "function" { return Err("expected function".into()); } let name = self.id()?; let type_param = if matches!(self.peek(), Tok::Lt) { self.eat(); let tp = self.id()?; if matches!(self.peek(), Tok::Id(x) if x == "extends") { self.eat(); let _bound = self.id()?; } self.expect(|x| matches!(x, Tok::Gt), "expected > after type parameter")?; Some(tp) } else { None }; self.expect(|x| matches!(x, Tok::LParen), "expected (")?; let mut params = Vec::new(); let mut param_types = Vec::new(); if !matches!(self.peek(), Tok::RParen) { loop { let p = self.id()?; let ty = self.annotation(type_param.as_deref())?.unwrap_or(ir::IrType::Any); params.push(p); param_types.push(ty); if matches!(self.peek(), Tok::Comma) { self.eat(); } else { break; } } } self.expect(|x| matches!(x, Tok::RParen), "expected )")?; let return_type = self.annotation(type_param.as_deref())?.unwrap_or(ir::IrType::Any); let saved = self.scope_type_param.clone(); self.scope_type_param = type_param.clone(); let body = self.block()?; self.scope_type_param = saved; Ok(Fun { name, params, param_types, return_type, body, type_param }) }
+    pub fn fun(&mut self) -> Result<Fun, String> { if !matches!(self.peek(), Tok::Id(keyword) if keyword == "function") { return Err("expected function".into()); } self.eat(); let name = self.id()?; let type_param = if matches!(self.peek(), Tok::Lt) { self.eat(); let tp = self.id()?; if matches!(self.peek(), Tok::Id(x) if x == "extends") { self.eat(); let _bound = self.id()?; } self.expect(|x| matches!(x, Tok::Gt), "expected > after type parameter")?; Some(tp) } else { None }; self.expect(|x| matches!(x, Tok::LParen), "expected (")?; let mut params = Vec::new(); let mut param_types = Vec::new(); if !matches!(self.peek(), Tok::RParen) { loop { let p = self.id()?; let ty = self.annotation(type_param.as_deref())?.unwrap_or(ir::IrType::Any); params.push(p); param_types.push(ty); if matches!(self.peek(), Tok::Comma) { self.eat(); } else { break; } } } self.expect(|x| matches!(x, Tok::RParen), "expected )")?; let return_type = self.annotation(type_param.as_deref())?.unwrap_or(ir::IrType::Any); let saved = self.scope_type_param.clone(); self.scope_type_param = type_param.clone(); let body = self.block()?; self.scope_type_param = saved; Ok(Fun { name, params, param_types, return_type, body, type_param }) }
     fn program(&mut self) -> Result<Vec<Fun>, String> { let mut f = Vec::new(); while !matches!(self.peek(), Tok::Eof) { f.push(self.fun()?); } Ok(f) }
 }

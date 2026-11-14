@@ -1,6 +1,6 @@
 function makeCounter(): () => number {
   let count: number = 0;
-  return () => {
+  return (): number => {
     count = count + 1;
     return count;
   };
