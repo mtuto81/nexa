@@ -183,7 +183,7 @@ struct ExternAbi {
     ret: ExternRetAbi,
 }
 // Generated Nexa functions are emitted under a reserved `nexa_fn_` prefix so
-// they can never collide with the libc symbols runtime.c links against
+// they can never collide with the libc symbols the Rust runtime links against
 // (socket, bind, exit, wait, ...). `main` must keep its real name because it
 // is the process entry point.
 fn fn_symbol(name: &str) -> String {

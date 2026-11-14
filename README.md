@@ -15,8 +15,9 @@ cargo run -- examples/arithmetic.ts -o /tmp/nexa-app
 /tmp/nexa-app
 ```
 
-The compiler emits a native ELF object through Cranelift and links it with
-`runtime.c` using GCC. The sample program exits with status `42`.
+The compiler emits a native ELF object through Cranelift, compiles the
+embedded Rust runtime to a static library, and links both with GCC. The sample
+program exits with status `42`.
 
 ## TypeScript front end
 

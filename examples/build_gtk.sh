@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 SRC=examples/gtk_app.ts
+NEXA_RUNTIME=$(ls /tmp/nexa-runtime-*.a 2>/dev/null | head -1 || true)
 GLUE=examples/gtk_app_glue.c
 OUT=gtk_app
 
@@ -16,7 +17,7 @@ echo "=== compiling C glue ==="
 gcc -c -fPIC -o /tmp/gtk_app_glue.o "$GLUE" $(pkg-config --cflags gtk+-3.0)
 
 echo "=== linking ==="
-gcc /tmp/nexa.o /tmp/gtk_app_glue.o runtime.c \
+gcc /tmp/nexa.o /tmp/gtk_app_glue.o "$NEXA_RUNTIME" \
     $(pkg-config --libs gtk+-3.0) \
     -lpthread \
     -o "$OUT"

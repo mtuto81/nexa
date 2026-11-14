@@ -17,10 +17,63 @@ use ir::Ty;
 fn leak_str(s: &str) -> &'static str { Box::leak(s.to_string().into_boxed_str()) }
 
 // Keep the native runtime in the compiler binary, just like the bundled
-// std/*.ts modules. The linker still uses GCC, so materialize the embedded C
-// source in /tmp for the duration of the link instead of depending on the
-// user's current directory or the source checkout being present.
-const EMBEDDED_RUNTIME_C: &str = include_str!("../runtime.c");
+// std/*.ts modules. The runtime is Rust source; it is compiled to a staticlib
+// on first use and cached in the system temp directory. GCC still performs the
+// final link so user programs keep the normal C/ELF toolchain behaviour.
+const EMBEDDED_RUNTIME_RS: &str = include_str!("../runtime.rs");
+
+/// Compile the embedded Rust runtime to a cached static library and return its
+/// path. The cache key is a hash of the runtime source, so editing runtime.rs
+/// automatically produces a fresh library while unchanged builds reuse one.
+fn runtime_staticlib() -> Result<PathBuf, String> {
+    static CACHED: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    CACHED.get_or_init(build_runtime_staticlib).clone()
+}
+
+fn build_runtime_staticlib() -> Result<PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    EMBEDDED_RUNTIME_RS.hash(&mut hasher);
+    let destination = env::temp_dir().join(format!("nexa-runtime-{:016x}.a", hasher.finish()));
+    if destination.is_file() {
+        return Ok(destination);
+    }
+
+    let build_temp = BuildTempDir::new()?;
+    let source = build_temp.path.join("runtime.rs");
+    fs::write(&source, EMBEDDED_RUNTIME_RS)
+        .map_err(|e| format!("cannot materialize embedded Rust runtime: {e}"))?;
+    let output = build_temp.path.join("libruntime.a");
+    let status = Command::new("rustc")
+        .args([
+            "--edition",
+            "2021",
+            "--crate-type",
+            "staticlib",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "panic=abort",
+            "-A",
+            "warnings",
+            "-o",
+        ])
+        .arg(&output)
+        .arg(&source)
+        .status()
+        .map_err(|e| format!("cannot run rustc to build the embedded runtime: {e}"))?;
+    if !status.success() {
+        return Err("failed to compile the embedded Rust runtime".into());
+    }
+    match fs::rename(&output, &destination) {
+        Ok(()) => Ok(destination),
+        // Another compiler process may have won the race; their library is
+        // byte-for-byte equivalent because it came from the same source hash.
+        Err(_) if destination.is_file() => Ok(destination),
+        Err(error) => Err(format!("cannot cache compiled runtime: {error}")),
+    }
+}
 
 /// A per-invocation scratch directory for the object and materialized runtime.
 /// Creating the directory atomically prevents concurrent compiler processes
@@ -642,12 +695,11 @@ fn run() -> Result<(), String> {
     let build_temp = BuildTempDir::new()?;
     let objpath = build_temp.path.join("nexa.o");
     fs::write(&objpath, obj.emit().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let runtime_path = build_temp.path.join("runtime.c");
-    fs::write(&runtime_path, EMBEDDED_RUNTIME_C).map_err(|e| format!("cannot materialize embedded runtime: {e}"))?;
+    let runtime_path = runtime_staticlib()?;
     let mut gcc = Command::new("gcc");
     gcc.arg(&objpath).arg(&runtime_path);
-    if debug { gcc.arg("-g").arg("-DNEXA_RC_DEBUG"); }
-    gcc.args(["-o", &out]);
+    if debug { gcc.arg("-g"); }
+    gcc.args(["-lpthread", "-ldl", "-lm", "-o", &out]);
     let status = gcc.status().map_err(|e| e.to_string())?;
     if !status.success() { return Err("link failed".into()); }
     println!("built {out}{}", if debug { " (debug symbols enabled; source-line DWARF pending)" } else { "" });
@@ -665,6 +717,17 @@ fn apply_inferred_return_types(functions: &mut [Fun], inferred: &HashMap<String,
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+
+    /// Path to the compiled Rust runtime staticlib shared by all tests.
+    fn runtime_lib() -> &'static str {
+        static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            runtime_staticlib()
+                .expect("compile the embedded Rust runtime")
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
 
     #[test]
     fn build_temp_directories_are_unique_and_cleaned_up() {
@@ -1060,7 +1123,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_array_length.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_array_length"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_array_length"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -1102,7 +1165,7 @@ mod safety_tests {
         let objpath = format!("/tmp/nexa_test_{tag}.o");
         fs::write(&objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([&objpath, "runtime.c", "-o", &format!("/tmp/nexa_test_{tag}")])
+            .args([&objpath, runtime_lib(), "-o", &format!("/tmp/nexa_test_{tag}")])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -1135,7 +1198,7 @@ mod safety_tests {
         let mut gcc = Command::new("gcc");
         gcc.args(["-DNEXA_RC_DEBUG", "-DNEXA_TESTING"]);
         if address_sanitizer { gcc.arg("-fsanitize=address"); }
-        let status = gcc.args([&objpath, "runtime.c", "-o", &exe]).status().unwrap();
+        let status = gcc.args([&objpath, runtime_lib(), "-o", &exe]).status().unwrap();
         assert!(status.success(), "gcc link failed");
         exe
     }
@@ -1291,7 +1354,7 @@ mod safety_tests {
         let status = Command::new("gcc")
             .arg("-DNEXA_RC_DEBUG")
             .arg(&source)
-            .arg("runtime.c")
+            .arg(runtime_lib())
             .arg("-o")
             .arg(&executable)
             .status()
@@ -1494,7 +1557,7 @@ mod safety_tests {
         let cpath = format!("/tmp/nexa_test_{tag}_helpers.c");
         fs::write(&cpath, c_source).unwrap();
         let status = Command::new("gcc")
-            .args([&objpath, "runtime.c", &cpath, "-o", &format!("/tmp/nexa_test_{tag}")])
+            .args([&objpath, runtime_lib(), &cpath, "-o", &format!("/tmp/nexa_test_{tag}")])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed (check C helper ABI/names)");
@@ -1532,7 +1595,7 @@ mod safety_tests {
             .map_err(|error| error.to_string())?;
         fs::write(&helper, c_source).map_err(|error| error.to_string())?;
         let status = Command::new("gcc")
-            .args([object.as_os_str(), std::ffi::OsStr::new("runtime.c"), helper.as_os_str(), std::ffi::OsStr::new("-pthread"), std::ffi::OsStr::new("-o"), executable.as_os_str()])
+            .args([object.as_os_str(), std::ffi::OsStr::new(runtime_lib()), helper.as_os_str(), std::ffi::OsStr::new("-pthread"), std::ffi::OsStr::new("-o"), executable.as_os_str()])
             .status().map_err(|error| error.to_string())?;
         if !status.success() { return Err("gcc link with C test helper failed".into()); }
         let output = Command::new(executable).output().map_err(|error| error.to_string())?;
@@ -2557,7 +2620,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_class.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_class"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_class"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -2600,7 +2663,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_extern.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_extern"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_extern"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed: malloc/free must resolve against libc");
@@ -2662,7 +2725,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_std.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_std"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_std"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -2720,7 +2783,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_generic.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_generic"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_generic"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -2772,7 +2835,7 @@ mod safety_tests {
         let obj = c.m.finish();
         let objpath = "/tmp/nexa_test_bounded_generic.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
-        let status = Command::new("gcc").args([objpath, "runtime.c", "-o", "/tmp/nexa_test_bounded_generic"]).status().unwrap();
+        let status = Command::new("gcc").args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_bounded_generic"]).status().unwrap();
         assert!(status.success(), "gcc link failed");
         let output = Command::new("/tmp/nexa_test_bounded_generic").output().unwrap();
         assert!(output.status.success());
@@ -2809,7 +2872,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_parsenum.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_parsenum"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_parsenum"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -2847,7 +2910,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_parsenum_bad.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_parsenum_bad"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_parsenum_bad"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -2907,7 +2970,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_string_field.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_string_field"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_string_field"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -2969,7 +3032,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_pointer_field.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_pointer_field"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_pointer_field"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed: puts/malloc/free must resolve against libc");
@@ -3013,10 +3076,10 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_from_cstring.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_from_cstring"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_from_cstring"])
             .status()
             .unwrap();
-        assert!(status.success(), "gcc link failed: nexa_str_free must resolve against runtime.c");
+        assert!(status.success(), "gcc link failed: nexa_str_free must resolve against the runtime");
         let output = Command::new("/tmp/nexa_test_from_cstring").output().unwrap();
         assert!(output.status.success(), "program must exit cleanly");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3051,7 +3114,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_from_cstring_nul.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_from_cstring_nul"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_from_cstring_nul"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed: write must resolve against libc");
@@ -3089,7 +3152,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_str_eq.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_str_eq"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_str_eq"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -3124,7 +3187,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_str_eq_neq.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_str_eq_neq"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_str_eq_neq"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -3162,7 +3225,7 @@ mod safety_tests {
         let objpath = "/tmp/nexa_test_funcptr.o";
         fs::write(objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
         let status = Command::new("gcc")
-            .args([objpath, "runtime.c", "-o", "/tmp/nexa_test_funcptr"])
+            .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_funcptr"])
             .status()
             .unwrap();
         assert!(status.success(), "gcc link failed");
@@ -3253,7 +3316,7 @@ mod safety_tests {
         let objpath = unique.with_extension("o");
         fs::write(&objpath, c.m.finish().emit().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let out = unique.with_extension("bin");
-        let status = Command::new("gcc").args([objpath.to_str().unwrap(), "runtime.c", "-o", out.to_str().unwrap()]).status().map_err(|e| e.to_string())?;
+        let status = Command::new("gcc").args([objpath.to_str().unwrap(), runtime_lib(), "-o", out.to_str().unwrap()]).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("gcc link failed".into()); }
         let output = Command::new(&out).output().map_err(|e| e.to_string())?;
         if !output.status.success() { return Err(format!("program failed: {}", String::from_utf8_lossy(&output.stderr))); }

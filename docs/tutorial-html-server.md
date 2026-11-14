@@ -136,7 +136,7 @@ main();
 
 ## 2. Build it
 
-Run the compiler from the Nexa repository root so it can find `runtime.c`:
+Run the compiler; it embeds and links its Rust runtime automatically:
 
 ```bash
 cd ~/Documents/Code/nexa
