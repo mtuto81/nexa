@@ -291,7 +291,7 @@ pub(crate) fn blank_unsafe_markers_named(source: &str, filename: &str) -> Result
 // `defer` is a Nexa-only statement. The SWC checker sees its body through a
 // harmless TypeScript block so type checking still covers deferred code; the
 // Nexa parser/code generator preserve the actual function-exit semantics.
-fn blank_defer_markers(source: &str) -> Result<String, String> {
+pub(crate) fn blank_defer_markers(source: &str) -> Result<String, String> {
     let mut out = source.as_bytes().to_vec();
     let mut search_from = 0usize;
     while let Some(start) = find_word_from(source, "defer", search_from) {
@@ -1657,6 +1657,27 @@ mod safety_tests {
         );
     }
 
+    #[test]
+    fn defer_is_accepted_through_the_module_loader_and_runs() {
+        let dir = scratch_dir("defer_module");
+        let entry = write_module(&dir, "defer_entry.ts", r#"
+            function cleanup(): number {
+              let s: string = "defer" + "module";
+              defer { std.log(std.strlen(s)); }
+              return 0;
+            }
+            function main(): number {
+              cleanup();
+              return 0;
+            }
+            main();
+        "#);
+        let flat = crate::modules::resolve_and_flatten(&entry)
+            .expect("the module loader must accept Nexa defer statements");
+        assert!(flat.code.contains("defer"));
+        assert_eq!(build_and_run(&entry).expect("defer program must compile and run"), "11\n");
+    }
+
     fn build_and_run_prog_with_c(source: &str, c_source: &str, tag: &str) -> String {
         let (externs, clean) = extract_extern_blocks(source).expect("extract extern");
         let swc_src = blank_unsafe_markers(&clean).expect("blank unsafe markers");
@@ -1685,7 +1706,7 @@ mod safety_tests {
     fn build_and_run_with_c(entry: &std::path::Path, c_source: &str) -> Result<String, String> {
         let flat = crate::modules::resolve_and_flatten(entry)?;
         let (externs, clean) = extract_extern_blocks(&flat.code)?;
-        let swc_src = blank_unsafe_markers(&clean)?;
+        let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean)?)?;
         let filename = entry.file_name().unwrap_or_default().to_string_lossy().to_string();
         let (module, flat_base) = parse_swc_module_with_base(&swc_src, &filename)?;
         checker::set_diagnostic_sources(flat.diagnostic_sources.iter().map(|(filename, source, offset)| {
@@ -3407,7 +3428,7 @@ mod safety_tests {
     fn build_and_run(entry: &std::path::Path) -> Result<String, String> {
         let flat = crate::modules::resolve_and_flatten(entry)?;
         let (externs, clean) = extract_extern_blocks(&flat.code)?;
-        let swc_src = blank_unsafe_markers(&clean)?;
+        let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean)?)?;
         let filename = entry.file_name().unwrap_or_default().to_string_lossy().to_string();
         let module = parse_swc_module(&swc_src, &filename)?;
         let inferred_returns = check_module_with_externs(&module, &externs, &flat.namespaces)?;
@@ -3433,7 +3454,7 @@ mod safety_tests {
     fn build_error(entry: &std::path::Path) -> Result<(), String> {
         let flat = crate::modules::resolve_and_flatten(entry)?;
         let (externs, clean) = extract_extern_blocks(&flat.code)?;
-        let swc_src = blank_unsafe_markers(&clean)?;
+        let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean)?)?;
         let filename = entry.file_name().unwrap_or_default().to_string_lossy().to_string();
         let (module, flat_base) = parse_swc_module_with_base(&swc_src, &filename)?;
         checker::set_diagnostic_sources(flat.diagnostic_sources.iter().map(|(filename, source, offset)| {

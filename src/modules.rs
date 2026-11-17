@@ -164,7 +164,11 @@ fn load_module(path: &Path, display: &str, canon: &Path, owners: &mut HashMap<St
     };
     let (_externs, clean) = extract_extern_blocks_named(&src, display)?;
     let blanked = blank_unsafe_markers_named(&clean, display)?;
-    let (module, base) = parse_swc_with_base(&blanked, display)?;
+    // `defer` is a Nexa-only statement; SWC must see its body as a plain block
+    // just like the top-level driver does. Keep `blanked` (which still contains
+    // `defer`) as the diagnostic source so reported columns match the file.
+    let swc_src = crate::blank_defer_markers(&blanked)?;
+    let (module, base) = parse_swc_with_base(&swc_src, display)?;
     let mut cuts: Vec<(usize, usize)> = Vec::new();
     let mut exports: HashSet<String> = HashSet::new();
     let mut clause_exports: Vec<(String, Span)> = Vec::new();
