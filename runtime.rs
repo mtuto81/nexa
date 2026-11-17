@@ -21,28 +21,7 @@ type CChar = i8;
 type CInt = i32;
 type CUint = u32;
 type CLong = i64;
-type CSsize = i64;
 type CSize = usize;
-
-#[repr(C)]
-struct CTimespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
-
-#[repr(C)]
-struct CSockaddr {
-    sa_family: u16,
-    sa_data: [CChar; 14],
-}
-
-#[repr(C)]
-struct CSockaddrIn {
-    sin_family: u16,
-    sin_port: u16,
-    sin_addr: u32,
-    sin_zero: [u8; 8],
-}
 
 #[repr(C)]
 struct CFile {
@@ -53,42 +32,18 @@ extern "C" {
     fn malloc(size: CSize) -> *mut u8;
     fn calloc(count: CSize, size: CSize) -> *mut u8;
     fn free(ptr: *mut u8);
-    fn fopen(path: *const CChar, mode: *const CChar) -> *mut CFile;
-    fn fclose(file: *mut CFile) -> CInt;
-    fn fseek(file: *mut CFile, offset: CLong, whence: CInt) -> CInt;
-    fn ftell(file: *mut CFile) -> CLong;
-    fn fread(ptr: *mut u8, size: CSize, count: CSize, file: *mut CFile) -> CSize;
     fn fwrite(ptr: *const u8, size: CSize, count: CSize, file: *mut CFile) -> CSize;
-    fn ferror(file: *mut CFile) -> CInt;
     fn fflush(file: *mut CFile) -> CInt;
     fn fputc(c: CInt, file: *mut CFile) -> CInt;
     fn printf(fmt: *const CChar, ...) -> CInt;
     static mut stdout: *mut CFile;
     static mut stderr: *mut CFile;
-    fn access(path: *const CChar, mode: CInt) -> CInt;
-    fn clock_gettime(clock_id: CInt, tp: *mut CTimespec) -> CInt;
     fn strtod(s: *const CChar, end: *mut *mut CChar) -> f64;
     fn memcmp(a: *const u8, b: *const u8, n: CSize) -> CInt;
-    fn fork() -> CInt;
     fn execvp(file: *const CChar, argv: *const *const CChar) -> CInt;
     fn pipe(fds: *mut CInt) -> CInt;
-    fn waitpid(pid: CInt, status: *mut CInt, options: CInt) -> CInt;
     fn _exit(code: CInt) -> !;
-    fn socket(domain: CInt, ty: CInt, protocol: CInt) -> CInt;
-    fn setsockopt(fd: CInt, level: CInt, option: CInt, value: *const u8, len: u32) -> CInt;
-    fn bind(fd: CInt, addr: *const CSockaddr, len: u32) -> CInt;
-    fn listen(fd: CInt, backlog: CInt) -> CInt;
-    fn accept(fd: CInt, addr: *mut CSockaddr, len: *mut u32) -> CInt;
-    fn recv(fd: CInt, buf: *mut u8, n: CSize, flags: CInt) -> CSsize;
-    fn send(fd: CInt, buf: *const u8, n: CSize, flags: CInt) -> CSsize;
-    fn close(fd: CInt) -> CInt;
 }
-
-const SEEK_END: CInt = 2;
-const SEEK_SET: CInt = 0;
-const F_OK: CInt = 0;
-const CLOCK_MONOTONIC: CInt = 1;
-const AF_INET: u16 = 2;
 
 // ---------------------------------------------------------------------------
 // Allocation-failure injection used by the test suite
@@ -405,104 +360,6 @@ pub extern "C" fn nexa_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5:
         let _ = (nr, a1, a2, a3, a4, a5, a6);
         -38 // ENOSYS
     }
-}
-
-// ---------------------------------------------------------------------------
-// Time
-// ---------------------------------------------------------------------------
-
-#[no_mangle]
-pub extern "C" fn nexa_time_now_ms() -> i64 {
-    let mut ts = CTimespec { tv_sec: 0, tv_nsec: 0 };
-    let rc = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
-    if rc != 0 {
-        return -1;
-    }
-    ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000
-}
-
-// ---------------------------------------------------------------------------
-// Filesystem helpers
-// ---------------------------------------------------------------------------
-
-unsafe fn path_from_tagged(path_ptr: i64) -> *const CChar {
-    (path_ptr & TAG_MASK) as *const CChar
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_fs_read_file(path_ptr: i64) -> i64 {
-    let path = unsafe { path_from_tagged(path_ptr) };
-    let mode = b"rb\0";
-    let f = unsafe { fopen(path, mode.as_ptr() as *const CChar) };
-    if f.is_null() {
-        return 0;
-    }
-    if unsafe { fseek(f, 0, SEEK_END) } != 0 {
-        unsafe { fclose(f) };
-        return 0;
-    }
-    let size = unsafe { ftell(f) };
-    if size < 0 || unsafe { fseek(f, 0, SEEK_SET) } != 0 {
-        unsafe { fclose(f) };
-        return 0;
-    }
-    let buf = unsafe { malloc(size as usize + 1) };
-    if buf.is_null() {
-        unsafe { fclose(f) };
-        return 0;
-    }
-    let got = unsafe { fread(buf, 1, size as usize, f) };
-    unsafe {
-        fclose(f);
-        *buf.add(got) = 0;
-    }
-    buf as i64
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_fs_read_file_len(path_ptr: i64) -> i64 {
-    let path = unsafe { path_from_tagged(path_ptr) };
-    let f = unsafe { fopen(path, b"rb\0".as_ptr() as *const CChar) };
-    if f.is_null() {
-        return -1;
-    }
-    if unsafe { fseek(f, 0, SEEK_END) } != 0 {
-        unsafe { fclose(f) };
-        return -1;
-    }
-    let size = unsafe { ftell(f) };
-    unsafe { fclose(f) };
-    if size < 0 { -1 } else { size }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_fs_write_file(
-    path_ptr: i64,
-    data_ptr: i64,
-    len: i64,
-    append: i64,
-) -> i64 {
-    let path = unsafe { path_from_tagged(path_ptr) };
-    let data = (data_ptr & TAG_MASK) as *const u8;
-    let mode: &[u8] = if append != 0 { b"ab\0" } else { b"wb\0" };
-    let f = unsafe { fopen(path, mode.as_ptr() as *const CChar) };
-    if f.is_null() {
-        return -1;
-    }
-    let wrote = unsafe { fwrite(data, 1, len.max(0) as usize, f) };
-    let failed = unsafe { ferror(f) } != 0;
-    unsafe { fclose(f) };
-    if failed || wrote != len.max(0) as usize {
-        -1
-    } else {
-        wrote as i64
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_fs_exists(path_ptr: i64) -> i64 {
-    let path = unsafe { path_from_tagged(path_ptr) };
-    if unsafe { access(path, F_OK) } == 0 { 1 } else { 0 }
 }
 
 // ---------------------------------------------------------------------------
@@ -894,86 +751,12 @@ pub extern "C" fn nexa_std_parse_number(tagged: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Networking helpers (IPv4)
-// ---------------------------------------------------------------------------
-
-#[no_mangle]
-pub extern "C" fn nexa_net_sockaddr_in(port: i64, addr: i64) -> i64 {
-    let sa = unsafe { malloc(std::mem::size_of::<CSockaddrIn>()) as *mut CSockaddrIn };
-    if sa.is_null() {
-        return 0;
-    }
-    unsafe {
-        (*sa).sin_family = AF_INET;
-        (*sa).sin_port = (port as u16).to_be();
-        (*sa).sin_addr = (addr as u32).to_be();
-        (*sa).sin_zero = [0; 8];
-    }
-    sa as i64
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_net_socket(domain: i64, ctype: i64, protocol: i64) -> i64 {
-    unsafe { socket(domain as CInt, ctype as CInt, protocol as CInt) as i64 }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_net_setsockopt(
-    fd: i64,
-    level: i64,
-    option: i64,
-    value: i64,
-    length: i64,
-) -> i64 {
-    unsafe {
-        setsockopt(
-            fd as CInt,
-            level as CInt,
-            option as CInt,
-            value as *const u8,
-            length as u32,
-        ) as i64
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_net_bind(fd: i64, addr: i64, len: i64) -> i64 {
-    unsafe { bind(fd as CInt, addr as *const CSockaddr, len as u32) as i64 }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_net_listen(fd: i64, backlog: i64) -> i64 {
-    unsafe { listen(fd as CInt, backlog as CInt) as i64 }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_net_accept(fd: i64) -> i64 {
-    unsafe { accept(fd as CInt, std::ptr::null_mut(), std::ptr::null_mut()) as i64 }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_net_recv(fd: i64, buf: i64, n: i64, flags: i64) -> i64 {
-    unsafe { recv(fd as CInt, buf as *mut u8, n.max(0) as usize, flags as CInt) as i64 }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_net_send(fd: i64, buf: i64, n: i64, flags: i64) -> i64 {
-    unsafe { send(fd as CInt, buf as *const u8, n.max(0) as usize, flags as CInt) as i64 }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_net_close(fd: i64) -> i64 {
-    unsafe { close(fd as CInt) as i64 }
-}
-
-// ---------------------------------------------------------------------------
 // Process helpers
 // ---------------------------------------------------------------------------
-
-#[no_mangle]
-pub extern "C" fn nexa_process_fork() -> i64 {
-    unsafe { fork() as i64 }
-}
+//
+// exec1/exec2 use execvp so the command is located on PATH, and the pipe
+// accessors expose the two file descriptors of one pipe allocation. fork,
+// wait and exit are issued as raw syscalls by std/process.
 
 #[no_mangle]
 pub extern "C" fn nexa_process_exec1(path: i64) -> i64 {
@@ -1011,13 +794,6 @@ pub extern "C" fn nexa_process_pipe_read(p: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn nexa_process_pipe_write(p: i64) -> i64 {
     unsafe { *((p as *const CInt).add(1)) as i64 }
-}
-
-#[no_mangle]
-pub extern "C" fn nexa_process_wait(pid: i64) -> i64 {
-    let mut status: CInt = 0;
-    unsafe { waitpid(pid as CInt, &mut status, 0) };
-    ((status >> 8) & 0xff) as i64
 }
 
 #[no_mangle]

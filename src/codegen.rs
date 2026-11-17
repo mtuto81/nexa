@@ -178,7 +178,8 @@ struct GlobalSlot {
 // LAYOUT-CONTROL GAP: this ABI still does not reproduce arbitrary C layouts.
 // Real-world structs like sockaddr_in mix 2-byte/4-byte fields and padding;
 // a Nexa class currently has only the layouts described by compute_struct_layout,
-// so helpers like nexa_net_sockaddr_in remain necessary.
+// so mixed-layout C structs must be built through byte-level std.mem helpers
+// (as std/net's sockaddrIn does).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExternLane {
     Integer,
