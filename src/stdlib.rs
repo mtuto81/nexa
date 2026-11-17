@@ -375,6 +375,12 @@ pub enum StdFunc {
 /// Context surface the codegen's std.* emission needs from the compiler.
 pub trait StdEmitter {
     fn emit_expr(&mut self, b: &mut FunctionBuilder, e: &Expr, vars: &HashMap<String, Variable>) -> Result<Value, String>;
+    /// Emit an argument expression and register it for release if it is an
+    /// owned temporary. Ops whose result aliases an argument (e.g.
+    /// `std.toCString`) must keep using `emit_expr` instead.
+    fn emit_arg(&mut self, b: &mut FunctionBuilder, e: &Expr, vars: &HashMap<String, Variable>) -> Result<Value, String> {
+        self.emit_expr(b, e, vars)
+    }
     // The statically-known type of an expression (codegen's expr_kind).
     fn expr_ir_kind(&self, _e: &Expr) -> IrType {
         IrType::Any
@@ -396,7 +402,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.log accepts one expression".into());
             }
-            let x = ctx.emit_expr(b, &args[0], vars)?;
+            let x = ctx.emit_arg(b, &args[0], vars)?;
             let fid = match ctx.expr_ir_kind(&args[0]) {
                 IrType::String => ctx.runtime_func(StdFunc::PrintCStr),
                 IrType::Boolean => ctx.runtime_func(StdFunc::PrintBool),
@@ -417,7 +423,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.parseNumber accepts one expression".into());
             }
-            let x = ctx.emit_expr(b, &args[0], vars)?;
+            let x = ctx.emit_arg(b, &args[0], vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ParseNumber), b.func);
             let call = b.ins().call(callee, &[x]);
             Ok(b.func.dfg.inst_results(call)[0])
@@ -426,7 +432,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.toInt accepts one expression".into());
             }
-            let x = ctx.emit_expr(b, &args[0], vars)?;
+            let x = ctx.emit_arg(b, &args[0], vars)?;
             Ok(match ctx.expr_ir_kind(&args[0]) {
                 IrType::F32 | IrType::F64 => b.ins().fcvt_to_sint(types::I64, x),
                 _ => x,
@@ -436,7 +442,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.toF32 accepts one expression".into());
             }
-            let x = ctx.emit_expr(b, &args[0], vars)?;
+            let x = ctx.emit_arg(b, &args[0], vars)?;
             Ok(match ctx.expr_ir_kind(&args[0]) {
                 IrType::F64 => b.ins().fdemote(types::F32, x),
                 IrType::F32 => x,
@@ -447,7 +453,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.toF64 accepts one expression".into());
             }
-            let x = ctx.emit_expr(b, &args[0], vars)?;
+            let x = ctx.emit_arg(b, &args[0], vars)?;
             Ok(match ctx.expr_ir_kind(&args[0]) {
                 IrType::F32 => b.ins().fpromote(types::F64, x),
                 IrType::F64 => x,
@@ -466,8 +472,8 @@ pub fn emit_std_call(
             if args.len() != 2 {
                 return Err("std.fromCString accepts two expressions".into());
             }
-            let ptr = ctx.emit_expr(b, &args[0], vars)?;
-            let len = ctx.emit_expr(b, &args[1], vars)?;
+            let ptr = ctx.emit_arg(b, &args[0], vars)?;
+            let len = ctx.emit_arg(b, &args[1], vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::FromCString), b.func);
             let call = b.ins().call(callee, &[ptr, len]);
             let out = b.func.dfg.inst_results(call)[0];
@@ -492,7 +498,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.strlen accepts one expression".into());
             }
-            let x = ctx.emit_expr(b, &args[0], vars)?;
+            let x = ctx.emit_arg(b, &args[0], vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::StrLen), b.func);
             let call = b.ins().call(callee, &[x]);
             Ok(b.func.dfg.inst_results(call)[0])
@@ -501,8 +507,8 @@ pub fn emit_std_call(
             if args.len() != 2 {
                 return Err("std.charAt accepts two expressions".into());
             }
-            let s = ctx.emit_expr(b, &args[0], vars)?;
-            let i = ctx.emit_expr(b, &args[1], vars)?;
+            let s = ctx.emit_arg(b, &args[0], vars)?;
+            let i = ctx.emit_arg(b, &args[1], vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::CharAt), b.func);
             let call = b.ins().call(callee, &[s, i]);
             Ok(b.func.dfg.inst_results(call)[0])
@@ -511,7 +517,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.process.exec1 accepts one expression".into());
             }
-            let p = ctx.emit_expr(b, &args[0], vars)?;
+            let p = ctx.emit_arg(b, &args[0], vars)?;
             let mask = b.ins().iconst(types::I64, 0x3FFF_FFFF_FFFF_FFFF);
             let p = b.ins().band(p, mask);
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcExec1), b.func);
@@ -522,8 +528,8 @@ pub fn emit_std_call(
             if args.len() != 2 {
                 return Err("std.process.exec2 accepts two expressions".into());
             }
-            let p = ctx.emit_expr(b, &args[0], vars)?;
-            let a = ctx.emit_expr(b, &args[1], vars)?;
+            let p = ctx.emit_arg(b, &args[0], vars)?;
+            let a = ctx.emit_arg(b, &args[1], vars)?;
             let mask = b.ins().iconst(types::I64, 0x3FFF_FFFF_FFFF_FFFF);
             let p = b.ins().band(p, mask);
             let a = b.ins().band(a, mask);
@@ -570,7 +576,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.loadN accepts one expression".into());
             }
-            let ptr = ctx.emit_expr(b, &args[0], vars)?;
+            let ptr = ctx.emit_arg(b, &args[0], vars)?;
             let flags = MemFlags::new();
             Ok(match op {
                 StdOp::Load8 => {
@@ -592,8 +598,8 @@ pub fn emit_std_call(
             if args.len() != 2 {
                 return Err("std.storeN accepts two expressions".into());
             }
-            let ptr = ctx.emit_expr(b, &args[0], vars)?;
-            let value = ctx.emit_expr(b, &args[1], vars)?;
+            let ptr = ctx.emit_arg(b, &args[0], vars)?;
+            let value = ctx.emit_arg(b, &args[1], vars)?;
             let flags = MemFlags::new();
             match op {
                 StdOp::Store8 => {
@@ -618,14 +624,16 @@ pub fn emit_std_call(
             if args.len() != 2 {
                 return Err("std.ptrAdd accepts two expressions".into());
             }
-            let ptr = ctx.emit_expr(b, &args[0], vars)?;
-            let offset = ctx.emit_expr(b, &args[1], vars)?;
+            let ptr = ctx.emit_arg(b, &args[0], vars)?;
+            let offset = ctx.emit_arg(b, &args[1], vars)?;
             Ok(b.ins().iadd(ptr, offset))
         }
         StdOp::PtrToNum | StdOp::NumToPtr => {
             if args.len() != 1 {
                 return Err("std pointer conversions accept one expression".into());
             }
+            // Pointer conversions hand back a view of the argument's storage;
+            // releasing the source here would dangle the result.
             ctx.emit_expr(b, &args[0], vars)
         }
         StdOp::FuncPtr => {
@@ -654,7 +662,7 @@ fn emit_arg_exprs(
 ) -> Result<Vec<Value>, String> {
     let mut xs = Vec::with_capacity(args.len());
     for a in args {
-        xs.push(ctx.emit_expr(b, a, vars)?);
+        xs.push(ctx.emit_arg(b, a, vars)?);
     }
     Ok(xs)
 }

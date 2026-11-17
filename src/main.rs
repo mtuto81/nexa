@@ -1392,6 +1392,33 @@ mod safety_tests {
     }
 
     #[test]
+    fn temporary_operands_and_std_arguments_are_released() {
+        let source = with_rc_extern(r#"
+            function mk(): string { return "a" + "b"; }
+            function cat(): string { return mk() + "c"; }
+            function churn(): number {
+              let i: number = 0;
+              let total: number = 0;
+              while (i < 100) {
+                let ok: boolean = mk() == "ab";
+                let s: string = cat() + mk();
+                total = total + std.strlen(mk()) + std.strlen(cat() + "d");
+                total = total + [7, 8, 9].length + [7, 8, 9][0];
+                i = i + 1;
+              }
+              return total;
+            }
+            function main(): number {
+              std.log(churn());
+              std.log(unsafe { nexa_live_strings() });
+              std.log(unsafe { nexa_live_arrays() });
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run_prog_with_externs(&source, "rc_temp_operands"), "1600\n0\n0\n");
+    }
+
+    #[test]
     fn rc_allocation_failures_exit_with_specific_diagnostics() {
         for (fail_after, allocation, tag) in [
             (0, "mutable capture cell", "rc_oom_cell"),
