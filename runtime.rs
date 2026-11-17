@@ -143,17 +143,28 @@ fn out_of_memory(allocation: &str) -> ! {
 
 pub const NEXA_RC_ENV: u64 = 1;
 pub const NEXA_RC_CELL: u64 = 2;
+pub const NEXA_RC_CELL_RC: u64 = 3;
+pub const NEXA_RC_STRING: u64 = 4;
+pub const NEXA_RC_ARRAY: u64 = 5;
+pub const NEXA_RC_CLASS: u64 = 6;
+pub const NEXA_RC_CLOSURE: u64 = 7;
 
 #[repr(C)]
 struct RcHeader {
     references: u64,
     kind: u64,
+    // Kind-specific metadata. Classes use it as a bitmask of eight-byte field
+    // slots that own a nested reference-counted value.
+    aux: u64,
     debug_next: *mut RcHeader,
 }
 
 static LIVE_HEADERS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 static LIVE_ENV_COUNT: AtomicI64 = AtomicI64::new(0);
 static LIVE_CELL_COUNT: AtomicI64 = AtomicI64::new(0);
+static LIVE_STRING_COUNT: AtomicI64 = AtomicI64::new(0);
+static LIVE_ARRAY_COUNT: AtomicI64 = AtomicI64::new(0);
+static LIVE_CLASS_COUNT: AtomicI64 = AtomicI64::new(0);
 
 fn registry() -> std::sync::MutexGuard<'static, Option<HashSet<usize>>> {
     LIVE_HEADERS.lock().unwrap_or_else(|e| e.into_inner())
@@ -177,20 +188,35 @@ fn is_registered(header: *mut RcHeader) -> bool {
         .is_some_and(|set| set.contains(&(header as usize)))
 }
 
+#[inline]
+fn is_static_string(ptr: i64) -> bool {
+    (ptr & STATIC_STRING_TAG) == STATIC_STRING_TAG
+}
+
 fn rc_header(ptr: i64) -> *mut RcHeader {
-    if ptr == 0 {
+    if ptr == 0 || is_static_string(ptr) {
         return std::ptr::null_mut();
     }
-    let header = (ptr as *mut RcHeader).wrapping_sub(1);
+    // Strings carry their tag in the high bits of the pointer. Mask the tag
+    // back off before locating the reference-count header. A heap string also
+    // stores its byte length in an eight-byte prefix between the RC header and
+    // the first data byte, so step back over that prefix too.
+    let mut raw = (ptr & TAG_MASK) as *mut u8;
+    if (ptr & STRING_TAG) == STRING_TAG {
+        raw = raw.wrapping_sub(std::mem::size_of::<i64>());
+    }
+    let header = (raw as *mut RcHeader).wrapping_sub(1);
     if !is_registered(header) {
-        eprintln!("nexa: invalid or already-released Nexa RC pointer");
+        eprintln!(
+            "nexa: invalid or already-released Nexa RC pointer ({ptr:#018x}, header {header:p})"
+        );
         std::io::stderr().flush().ok();
         unsafe { _exit(134) }
     }
     header
 }
 
-fn rc_alloc(size: usize, kind: u64) -> *mut u8 {
+fn rc_alloc(size: usize, kind: u64, aux: u64) -> *mut u8 {
     if should_fail_alloc() {
         return std::ptr::null_mut();
     }
@@ -201,6 +227,7 @@ fn rc_alloc(size: usize, kind: u64) -> *mut u8 {
     unsafe {
         (*header).references = 1;
         (*header).kind = kind;
+        (*header).aux = aux;
         (*header).debug_next = std::ptr::null_mut();
     }
     register_header(header);
@@ -240,37 +267,71 @@ pub extern "C" fn nexa_rc_dec(ptr: i64) {
     if header.is_null() {
         return;
     }
-    let (kind, references) = unsafe {
+    let (kind, aux, references) = unsafe {
         assert!(
             (*header).references > 0,
             "decrementing a dead Nexa RC allocation"
         );
         (*header).references -= 1;
-        ((*header).kind, (*header).references)
+        ((*header).kind, (*header).aux, (*header).references)
     };
     if references != 0 {
         return;
     }
-    if kind == NEXA_RC_ENV {
-        LIVE_ENV_COUNT.fetch_sub(1, Ordering::SeqCst);
-        // Drop the RC children stored in capture slots.
-        #[repr(C)]
-        struct Env {
-            slot_count: i64,
-            cell_mask: i64,
-            // slots follow
-        }
-        let env = ptr as *const Env;
-        let (slot_count, cell_mask) = unsafe { ((*env).slot_count, (*env).cell_mask) };
-        let slots = unsafe { (env as *const i64).add(2) };
-        for i in 0..slot_count {
-            if cell_mask & (1i64 << i) != 0 {
-                let child = unsafe { *slots.add(i as usize) };
-                nexa_rc_dec(child);
+    match kind {
+        NEXA_RC_ENV => {
+            LIVE_ENV_COUNT.fetch_sub(1, Ordering::SeqCst);
+            // Drop the RC children stored in capture slots. Mutable captures
+            // hold a cell (always RC); immutable captures hold the value
+            // directly and are only flagged when that value is itself RC.
+            #[repr(C)]
+            struct Env {
+                slot_count: i64,
+                drop_mask: i64,
+                // slots follow
+            }
+            let env = ptr as *const Env;
+            let (slot_count, drop_mask) = unsafe { ((*env).slot_count, (*env).drop_mask) };
+            let slots = unsafe { (env as *const i64).add(2) };
+            for i in 0..slot_count {
+                if drop_mask & (1i64 << i) != 0 {
+                    let child = unsafe { *slots.add(i as usize) };
+                    nexa_rc_dec(child);
+                }
             }
         }
-    } else if kind == NEXA_RC_CELL {
-        LIVE_CELL_COUNT.fetch_sub(1, Ordering::SeqCst);
+        NEXA_RC_CELL => {
+            LIVE_CELL_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+        NEXA_RC_CELL_RC => {
+            LIVE_CELL_COUNT.fetch_sub(1, Ordering::SeqCst);
+            let value = unsafe { *(ptr as *const i64) };
+            nexa_rc_dec(value);
+        }
+        NEXA_RC_STRING => {
+            LIVE_STRING_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+        NEXA_RC_ARRAY => {
+            LIVE_ARRAY_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+        NEXA_RC_CLASS => {
+            LIVE_CLASS_COUNT.fetch_sub(1, Ordering::SeqCst);
+            // `aux` has one bit per eight-byte field slot. Only fields whose
+            // static type owns a reference-counted value are flagged, and
+            // eight-byte-aligned fields always land on an exact slot.
+            for slot in 0..64 {
+                if aux & (1u64 << slot) != 0 {
+                    let child = unsafe { *((ptr as *const i64).add(slot)) };
+                    nexa_rc_dec(child);
+                }
+            }
+        }
+        NEXA_RC_CLOSURE => {
+            // A closure owns one reference to its environment.
+            let env = unsafe { *((ptr as *const i64).add(1)) };
+            nexa_rc_dec(env);
+        }
+        _ => {}
     }
     unregister_header(header);
     unsafe { free(header as *mut u8) }
@@ -284,6 +345,21 @@ pub extern "C" fn nexa_live_closure_envs() -> i64 {
 #[no_mangle]
 pub extern "C" fn nexa_live_capture_cells() -> i64 {
     LIVE_CELL_COUNT.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn nexa_live_strings() -> i64 {
+    LIVE_STRING_COUNT.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn nexa_live_arrays() -> i64 {
+    LIVE_ARRAY_COUNT.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn nexa_live_classes() -> i64 {
+    LIVE_CLASS_COUNT.load(Ordering::SeqCst)
 }
 
 // ---------------------------------------------------------------------------
@@ -350,7 +426,7 @@ pub extern "C" fn nexa_time_now_ms() -> i64 {
 // ---------------------------------------------------------------------------
 
 unsafe fn path_from_tagged(path_ptr: i64) -> *const CChar {
-    (path_ptr & i64::MAX) as *const CChar
+    (path_ptr & TAG_MASK) as *const CChar
 }
 
 #[no_mangle]
@@ -407,7 +483,7 @@ pub extern "C" fn nexa_fs_write_file(
     append: i64,
 ) -> i64 {
     let path = unsafe { path_from_tagged(path_ptr) };
-    let data = (data_ptr & i64::MAX) as *const u8;
+    let data = (data_ptr & TAG_MASK) as *const u8;
     let mode: &[u8] = if append != 0 { b"ab\0" } else { b"wb\0" };
     let f = unsafe { fopen(path, mode.as_ptr() as *const CChar) };
     if f.is_null() {
@@ -433,11 +509,18 @@ pub extern "C" fn nexa_fs_exists(path_ptr: i64) -> i64 {
 // Nexa strings
 // ---------------------------------------------------------------------------
 
+// Two tag bits are reserved above the userspace address range:
+//   - STRING_TAG marks a heap-allocated, reference-counted Nexa string.
+//   - STATIC_STRING_TAG marks an immutable compile-time literal. Shared
+//     retain/release operations treat static strings as immortal, so literal
+//     values can be freely copied and dropped without allocating.
+const TAG_MASK: i64 = 0x3FFF_FFFF_FFFF_FFFF;
 const STRING_TAG: i64 = i64::MIN;
+const STATIC_STRING_TAG: i64 = i64::MIN | (1i64 << 62);
 
 #[inline]
 unsafe fn str_data(tagged: i64) -> *const u8 {
-    (tagged & i64::MAX) as *const u8
+    (tagged & TAG_MASK) as *const u8
 }
 
 #[inline]
@@ -446,10 +529,15 @@ unsafe fn str_len(tagged: i64) -> usize {
 }
 
 unsafe fn alloc_string(bytes: &[u8]) -> i64 {
-    let buf = malloc(std::mem::size_of::<i64>() + bytes.len() + 1) as *mut i64;
+    let buf = rc_alloc(
+        std::mem::size_of::<i64>() + bytes.len() + 1,
+        NEXA_RC_STRING,
+        0,
+    ) as *mut i64;
     if buf.is_null() {
         return 0;
     }
+    LIVE_STRING_COUNT.fetch_add(1, Ordering::SeqCst);
     *buf = bytes.len() as i64;
     let out = (buf as *mut u8).add(std::mem::size_of::<i64>());
     if !bytes.is_empty() {
@@ -466,10 +554,15 @@ pub extern "C" fn nexa_concat_str(a: i64, b: i64) -> i64 {
         let right = str_data(b);
         let left_len = str_len(a);
         let right_len = str_len(b);
-        let buf = malloc(std::mem::size_of::<i64>() + left_len + right_len + 1) as *mut i64;
+        let buf = rc_alloc(
+            std::mem::size_of::<i64>() + left_len + right_len + 1,
+            NEXA_RC_STRING,
+            0,
+        ) as *mut i64;
         if buf.is_null() {
             return 0;
         }
+        LIVE_STRING_COUNT.fetch_add(1, Ordering::SeqCst);
         *buf = (left_len + right_len) as i64;
         let out = (buf as *mut u8).add(std::mem::size_of::<i64>());
         if left_len > 0 {
@@ -485,11 +578,34 @@ pub extern "C" fn nexa_concat_str(a: i64, b: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn nexa_from_cstring(src_ptr: i64, n: i64) -> i64 {
-    let src = (src_ptr & i64::MAX) as *const u8;
+    let src = (src_ptr & TAG_MASK) as *const u8;
     let len = n.max(0) as usize;
     unsafe {
         let bytes = std::slice::from_raw_parts(src, len);
         alloc_string(bytes)
+    }
+}
+
+/// Convert a NUL-terminated C string returned by an extern "C" function into
+/// an owned Nexa string. The bytes are copied, so the result does not alias
+/// C-owned storage and is safe to drop with the normal reference-counted path.
+#[no_mangle]
+pub extern "C" fn nexa_string_from_cstr(src_ptr: i64) -> i64 {
+    if src_ptr == 0 {
+        return 0;
+    }
+    let src = (src_ptr & TAG_MASK) as *const u8;
+    unsafe {
+        let mut len = 0usize;
+        while *src.add(len) != 0 {
+            len += 1;
+        }
+        let string = alloc_string(std::slice::from_raw_parts(src, len));
+        if string == 0 {
+            0
+        } else {
+            string | STRING_TAG
+        }
     }
 }
 
@@ -525,8 +641,9 @@ pub extern "C" fn nexa_char_at(tagged: i64, index: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn nexa_str_free(tagged: i64) {
-    let buf = (tagged & i64::MAX) as *mut u8;
-    unsafe { free(buf.sub(std::mem::size_of::<i64>())) }
+    // Kept for existing extern callers: releasing a string now goes through the
+    // reference-counted path (and is a no-op for immortal literals).
+    nexa_rc_dec(tagged)
 }
 
 // ---------------------------------------------------------------------------
@@ -536,11 +653,13 @@ pub extern "C" fn nexa_str_free(tagged: i64) {
 #[repr(C)]
 struct Env {
     slot_count: i64,
-    cell_mask: i64,
+    // One bit per capture slot: set when dropping the environment must release
+    // that slot (a mutable capture's cell, or an immutable RC value).
+    drop_mask: i64,
 }
 
 #[no_mangle]
-pub extern "C" fn nexa_env_new(slot_count: i64, cell_mask: i64) -> i64 {
+pub extern "C" fn nexa_env_new(slot_count: i64, drop_mask: i64) -> i64 {
     if !(0..=63).contains(&slot_count) {
         eprintln!(
             "nexa: invalid closure environment layout ({slot_count} capture slots)"
@@ -549,14 +668,14 @@ pub extern "C" fn nexa_env_new(slot_count: i64, cell_mask: i64) -> i64 {
         unsafe { _exit(70) }
     }
     let size = std::mem::size_of::<Env>() + slot_count as usize * std::mem::size_of::<i64>();
-    let env = rc_alloc(size, NEXA_RC_ENV);
+    let env = rc_alloc(size, NEXA_RC_ENV, 0);
     if env.is_null() {
         out_of_memory("closure environment");
     }
     unsafe {
         let header = env as *mut Env;
         (*header).slot_count = slot_count;
-        (*header).cell_mask = cell_mask;
+        (*header).drop_mask = drop_mask;
     }
     LIVE_ENV_COUNT.fetch_add(1, Ordering::SeqCst);
     env as i64
@@ -580,8 +699,9 @@ pub extern "C" fn nexa_env_set(env: i64, slot: i64, value: i64) -> i64 {
 }
 
 #[no_mangle]
-pub extern "C" fn nexa_cell_new(value: i64) -> i64 {
-    let cell = rc_alloc(std::mem::size_of::<i64>(), NEXA_RC_CELL);
+pub extern "C" fn nexa_cell_new(value: i64, owns_rc: i64) -> i64 {
+    let kind = if owns_rc != 0 { NEXA_RC_CELL_RC } else { NEXA_RC_CELL };
+    let cell = rc_alloc(std::mem::size_of::<i64>(), kind, 0);
     if cell.is_null() {
         out_of_memory("mutable capture cell");
     }
@@ -597,6 +717,19 @@ pub extern "C" fn nexa_cell_get(cell: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn nexa_cell_set(cell: i64, value: i64) -> i64 {
+    // The cell owns its value. Replacing it releases the previous reference;
+    // callers pass an owned reference for the new value (retaining first when
+    // the source was a borrow).
+    let header = rc_header(cell);
+    let owns = if header.is_null() {
+        false
+    } else {
+        unsafe { (*header).kind == NEXA_RC_CELL_RC }
+    };
+    if owns {
+        let old = unsafe { *(cell as *const i64) };
+        nexa_rc_dec(old);
+    }
     unsafe { *(cell as *mut i64) = value };
     value
 }
@@ -611,15 +744,12 @@ type ClosureCode = unsafe extern "C" fn(i64) -> i64;
 
 #[no_mangle]
 pub extern "C" fn nexa_closure_new(code_ptr: i64, env_ptr: i64) -> i64 {
-    if should_fail_alloc() {
-        nexa_rc_dec(env_ptr);
-        out_of_memory("closure object");
-    }
-    let closure = unsafe { malloc(std::mem::size_of::<Closure>()) as *mut Closure };
+    let closure = rc_alloc(std::mem::size_of::<Closure>(), NEXA_RC_CLOSURE, 0);
     if closure.is_null() {
         nexa_rc_dec(env_ptr);
         out_of_memory("closure object");
     }
+    let closure = closure as *mut Closure;
     unsafe {
         (*closure).code_ptr = code_ptr;
         (*closure).env_ptr = env_ptr;
@@ -641,41 +771,51 @@ pub extern "C" fn nexa_closure_call(closure_ptr: i64) -> i64 {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn nexa_class_new(size: i64) -> i64 {
-    unsafe { calloc(1, size.max(0) as usize) as i64 }
+pub extern "C" fn nexa_class_new(size: i64, rc_field_mask: i64) -> i64 {
+    let ptr = rc_alloc(size.max(0) as usize, NEXA_RC_CLASS, rc_field_mask as u64);
+    if ptr.is_null() {
+        return 0;
+    }
+    LIVE_CLASS_COUNT.fetch_add(1, Ordering::SeqCst);
+    ptr as i64
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_new(length: i64) -> i64 {
-    let buf = unsafe { calloc(length.max(0) as usize + 1, std::mem::size_of::<i64>()) } as *mut i64;
+    let size = (length.max(0) as usize + 1) * std::mem::size_of::<i64>();
+    let buf = rc_alloc(size, NEXA_RC_ARRAY, 0) as *mut i64;
     if buf.is_null() {
         return 0;
     }
+    LIVE_ARRAY_COUNT.fetch_add(1, Ordering::SeqCst);
     unsafe {
         *buf = length;
-        (buf.add(1)) as i64
     }
+    // The array pointer addresses the length slot; elements start one slot
+    // later. Keeping the pointer at the payload start means the shared RC
+    // header lookup works uniformly for arrays and other untagged values.
+    buf as i64
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_get(array: i64, index: i64) -> i64 {
-    unsafe { *((array as *const i64).add(index as usize)) }
+    unsafe { *((array as *const i64).add(1 + index as usize)) }
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_set(array: i64, index: i64, value: i64) -> i64 {
-    unsafe { *((array as *mut i64).add(index as usize)) = value };
+    unsafe { *((array as *mut i64).add(1 + index as usize)) = value };
     value
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_get_f32(array: i64, index: i64) -> i64 {
-    unsafe { *((array as *const i32).add(index as usize)) as i64 }
+    unsafe { *((array as *const i32).add(2 + index as usize)) as i64 }
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_set_f32(array: i64, index: i64, value: i64) -> i64 {
-    unsafe { *((array as *mut i32).add(index as usize)) = value as i32 };
+    unsafe { *((array as *mut i32).add(2 + index as usize)) = value as i32 };
     value
 }
 

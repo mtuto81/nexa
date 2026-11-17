@@ -1235,6 +1235,9 @@ mod safety_tests {
         extern "C" {
           function nexa_live_closure_envs(): number;
           function nexa_live_capture_cells(): number;
+          function nexa_live_strings(): number;
+          function nexa_live_arrays(): number;
+          function nexa_live_classes(): number;
         }
     "#;
 
@@ -1300,6 +1303,92 @@ mod safety_tests {
             build_and_run_prog_with_externs(&source, "rc_stress")
         };
         assert_eq!(output, "0\n0\n");
+    }
+
+    #[test]
+    fn string_and_array_rc_counts_return_to_zero_after_loop_churn() {
+        let source = with_rc_extern(r#"
+            function churn(): number {
+              let i: number = 0;
+              while (i < 200) {
+                let a: string = "x" + "y";
+                let b: string = a + "z";
+                let xs: number[] = [i, i + 1, i + 2];
+                let grown: number[] = new Array<number>(3);
+                grown[0] = i;
+                let total: number = 0;
+                for (const v of [4, 5, 6]) { total = total + v; }
+                i = i + 1;
+              }
+              return 0;
+            }
+            function main(): number {
+              churn();
+              std.log(unsafe { nexa_live_strings() });
+              std.log(unsafe { nexa_live_arrays() });
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run_prog_with_externs(&source, "rc_string_array_churn"), "0\n0\n");
+    }
+
+    #[test]
+    fn class_field_rc_counts_return_to_zero_after_loop_churn() {
+        let source = with_rc_extern(r#"
+            class Box {
+              label: string;
+              constructor(label: string) { this.label = label; }
+              rename(label: string): void { this.label = label; }
+            }
+            function churn(): number {
+              let kept: Box = new Box("start");
+              let i: number = 0;
+              while (i < 200) {
+                kept.rename("label" + "x");
+                let other: Box = new Box("y" + "z");
+                i = i + 1;
+              }
+              return 0;
+            }
+            function main(): number {
+              churn();
+              std.log(unsafe { nexa_live_strings() });
+              std.log(unsafe { nexa_live_classes() });
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run_prog_with_externs(&source, "rc_class_churn"), "0\n0\n");
+    }
+
+    #[test]
+    fn nested_loops_and_string_iteration_release_every_iteration_value() {
+        let source = with_rc_extern(r#"
+            function churn(): number {
+              let i: number = 0;
+              while (i < 50) {
+                for (let k = 0; k < 5; k = k + 1) {
+                  let arr: number[] = [i, k];
+                  let sum: number = 0;
+                  for (const v of arr) { sum = sum + v; }
+                }
+                let text: string = "abc";
+                let pieces: number = 0;
+                for (const ch of text) {
+                  let piece: string = ch + "!";
+                  pieces = pieces + std.strlen(piece);
+                }
+                i = i + 1;
+              }
+              return 0;
+            }
+            function main(): number {
+              churn();
+              std.log(unsafe { nexa_live_strings() });
+              std.log(unsafe { nexa_live_arrays() });
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run_prog_with_externs(&source, "rc_nested_loop_churn"), "0\n0\n");
     }
 
     #[test]
@@ -3047,30 +3136,22 @@ mod safety_tests {
     #[test]
     fn from_cstring_roundtrip_copies_not_aliases() {
         // Round-trip: toCString -> fromCString must reproduce the exact bytes,
-        // and fromCString must COPY (not alias), so the returned string stays
-        // valid even after the source Pointer's buffer is freed. The source is
-        // a heap string (built by concat) so free() is legal.
+        // and fromCString must COPY (not alias). Overwriting the aliased source
+        // buffer through the Pointer must not change the copied string, which
+        // stays valid and concatenable for normal reference-counted ownership.
         let source = r#"
-            extern "C" {
-              function nexa_str_free(ptr: Pointer): void;
-            }
             function main(): number {
               let original: string = "he" + "llo";
               let asPtr: Pointer = std.toCString(original);
               let back: string = std.fromCString(asPtr, 5);
-              unsafe { nexa_str_free(asPtr); }
+              std.store8(asPtr, 88);
               std.log(back);
               std.log(back + " world");
               return 0;
             }
         "#;
         let (classes, _interfaces, functions, _globals) = parse_nexa(source).expect("parser should handle std.fromCString");
-        let (externs, _) = extract_extern_blocks(source).expect("extract extern signatures");
-        assert_eq!(externs.len(), 1);
-        assert_eq!(externs["nexa_str_free"].params, vec![Ty::Pointer]);
-
         let mut c = Compiler::new().expect("compiler init");
-        c.declare_externs(&externs).expect("declare extern imports");
         c.compile(&classes, &functions, &[]).expect("compile fromCString program");
         let obj = c.m.finish();
         let objpath = "/tmp/nexa_test_from_cstring.o";
@@ -3079,13 +3160,13 @@ mod safety_tests {
             .args([objpath, runtime_lib(), "-o", "/tmp/nexa_test_from_cstring"])
             .status()
             .unwrap();
-        assert!(status.success(), "gcc link failed: nexa_str_free must resolve against the runtime");
+        assert!(status.success(), "gcc link failed");
         let output = Command::new("/tmp/nexa_test_from_cstring").output().unwrap();
         assert!(output.status.success(), "program must exit cleanly");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let lines: Vec<&str> = stdout.lines().collect();
         assert_eq!(lines, vec!["hello", "hello world"],
-            "fromCString must copy the buffer so it survives freeing the source, and remain concatenable");
+            "fromCString must copy the buffer so it is unaffected by later writes to the source, and remain concatenable");
     }
 
     #[test]

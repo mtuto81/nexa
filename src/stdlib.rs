@@ -459,7 +459,7 @@ pub fn emit_std_call(
                 return Err("std.toCString accepts one expression".into());
             }
             let x = ctx.emit_expr(b, &args[0], vars)?;
-            let mask = b.ins().iconst(types::I64, i64::MAX);
+            let mask = b.ins().iconst(types::I64, 0x3FFF_FFFF_FFFF_FFFF);
             Ok(b.ins().band(x, mask))
         }
         StdOp::FromCString => {
@@ -512,7 +512,7 @@ pub fn emit_std_call(
                 return Err("std.process.exec1 accepts one expression".into());
             }
             let p = ctx.emit_expr(b, &args[0], vars)?;
-            let mask = b.ins().iconst(types::I64, i64::MAX);
+            let mask = b.ins().iconst(types::I64, 0x3FFF_FFFF_FFFF_FFFF);
             let p = b.ins().band(p, mask);
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcExec1), b.func);
             let call = b.ins().call(callee, &[p]);
@@ -524,7 +524,7 @@ pub fn emit_std_call(
             }
             let p = ctx.emit_expr(b, &args[0], vars)?;
             let a = ctx.emit_expr(b, &args[1], vars)?;
-            let mask = b.ins().iconst(types::I64, i64::MAX);
+            let mask = b.ins().iconst(types::I64, 0x3FFF_FFFF_FFFF_FFFF);
             let p = b.ins().band(p, mask);
             let a = b.ins().band(a, mask);
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcExec2), b.func);
