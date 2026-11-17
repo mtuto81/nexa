@@ -1,4 +1,4 @@
--# Nexa prototype
+# Nexa prototype
 
 This is a deliberately small native TypeScript compiler experiment for
 non-web applications.
@@ -77,11 +77,14 @@ construction are intentionally next.
   early-return reachability checks, and function-scope LIFO `defer`.
 - Fixed-layout classes, structural field-only interfaces, and object literals
   only when checked against a named interface.
-- One-level closures with number/boolean captures, shared mutable capture
-  cells, and reference counting for closure environments/cells.
+- One-level closures with scalar and reference-counted captures, shared mutable
+  capture cells, and reference counting for strings, arrays, class instances,
+  closure environments, closures, and mutable capture cells.
 - Sized and literal arrays, indexed reads/writes, and `.length`.
 - Named and namespace imports, exported functions/classes/module globals, and
   bundled `std/fs`, `std/mem`, `std/net`, `std/process`, and `std/time` modules.
+  The bundled modules issue Linux system calls through `std.syscall` and declare
+  no native C interface.
 - `extern "C"` calls inside `unsafe` blocks, including System V AMD64
   struct-by-value ABI handling for supported layouts.
 
@@ -101,15 +104,18 @@ host denies socket creation.
 - Cranelift 0.125 (`codegen`, `frontend`, `module`, `object`)
 - SWC 45 (`swc_ecma_parser`, `swc_ecma_ast`, `swc_common`)
 - GCC for final linking
-- The host Linux C runtime for `printf`
+- The host Linux C runtime, used by the runtime only for stdio, `strtod`,
+  `execvp`/`pipe`, and the allocator backing reference-counted headers; all
+  filesystem, network, time, and process control in `std/*` uses raw syscalls.
 
 ## Next architectural step
 
-Introduce a typed intermediate representation between parsing and Cranelift.
-That IR should make `i64`, strings, and later objects explicit, centralize name
-resolution/type checking, and give the runtime a stable ABI. The first useful
-extension would be a real string constant/data section plus `console.log` for
-strings, followed by conditionals and loops.
+Reference counting now reclaims the heap values the language can currently
+create. It does not collect reference cycles; a tracing collector or a
+cycle-aware scheme remains the long-term direction for general object graphs.
+The standard library can continue to grow as ordinary Nexa modules over the
+syscall layer, keeping compiler changes reserved for genuinely new language
+semantics.
 
 The platform direction is:
 

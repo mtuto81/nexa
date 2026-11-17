@@ -42,19 +42,28 @@ TypeScript/JavaScript capture-by-reference behavior.
 
 ## Memory management
 
-The runtime boundary will make heap ownership explicit so the first allocator
-can be replaced later. The initial implementation can use reference-counted
-objects for deterministic reclamation, with weak back-references where the
-language subset permits them. The long-term target is a tracing mark-sweep GC
-for cycles and general TypeScript object behavior.
+Heap values carry a reference-counted header. Strings, arrays, class instances,
+closures, closure environments, and mutable capture cells are all RC kinds; the
+runtime tracks live allocations so a stale or double release is diagnosed rather
+than silently corrupting memory. Reclamation is deterministic: code generation
+retains on copy and releases on assignment replacement, scope exit, and each
+iteration of a loop body, while the runtime deep-drops RC fields inside classes
+and closure environments. Reference cycles are not collected yet.
 
-## Implementation order
+The native runtime itself is written in Rust and compiled to a static library by
+the driver. Its C ABI surface is deliberately small: allocation and RC
+operations, string/array/class/closure primitives, printing, and a raw
+`nexa_syscall6` entry point. Filesystem, time, network, and process control live
+in ordinary Nexa `std/*` modules that call `std.syscall` directly, so the
+standard library does not declare a native C interface. Any future core-language
+feature that seems to need an OS call baked into codegen is a design smell; OS
+dependency belongs in the library layer.
 
-1. Add a type field to every SSA value and lower monomorphic `number` and
-   `boolean` instructions directly to Cranelift machine values.
-2. Add typed function signatures and reject accidental boxed/typed crossings.
-3. Add `Value` boxing only for `any` and dynamic boundaries.
-4. Add fixed-layout classes and typed field offsets.
-5. Add capture analysis and heap environments for closures.
-6. Introduce the heap API and then choose reference counting versus tracing GC
-   based on real Nexa allocation patterns.
+## Runtime boundary
+
+The compiler emits Cranelift code that calls a fixed set of C-ABI runtime
+symbols. The runtime is linked from an embedded, hash-cached Rust `staticlib`.
+Native OS access reaches generated code only through `std.syscall`, which lowers
+to `nexa_syscall6` and the Linux syscall ABI (rax for the number, rdi/rsi/rdx/
+r10/r8/r9 for arguments). This keeps the compiler core free of direct libc or
+OS dependencies and lets `std/*` remain swappable library code.
