@@ -1,9 +1,8 @@
-// Builtin std.* dispatch, centralized across the three pipeline stages so that
+// Builtin std.* dispatch, centralized across the compiler stages so that
 // each stage no longer hard-codes the internal std.* name strings.
 //
 // Stage interfaces:
 //   - Checker:   stdlib::StdOp::of(name) + stdlib::check_call(...)
-//   - IR:        stdlib::is_log(...) + stdlib::StdOp::of(name).ir_type()
 //   - Codegen:   stdlib::StdOp::of(name) + stdlib::emit_std_call(...)
 
 use std::collections::HashMap;
@@ -80,13 +79,6 @@ impl StdOp {
             | StdOp::ProcPipeWrite => IrType::Number,
         }
     }
-}
-
-// console.log is normalized to std.log at parse time, but the IR lowering's
-// log-instruction detection also accepts the legacy alias, matching the
-// original behaviour.
-pub fn is_log(name: &str) -> bool {
-    name == "console.log" || name == "std.log"
 }
 
 // Whether the op validates the types of its argument expressions. Log, In,

@@ -16,11 +16,53 @@ use codegen::Compiler;
 use ir::Ty;
 fn leak_str(s: &str) -> &'static str { Box::leak(s.to_string().into_boxed_str()) }
 
+#[cfg(windows)]
+fn msvc_build_environment() -> Result<Vec<(String, String)>, String> {
+    let install = if let Some(path) = env::var_os("VSINSTALLDIR") {
+        PathBuf::from(path)
+    } else {
+        let vswhere = env::var_os("ProgramFiles(x86)")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
+            .join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+        let found = Command::new(&vswhere)
+            .args(["-latest", "-products", "*", "-property", "installationPath"])
+            .output()
+            .map_err(|e| format!("cannot locate Visual Studio Build Tools using {}: {e}", vswhere.display()))?;
+        if !found.status.success() {
+            return Err("vswhere could not locate a Visual Studio installation".into());
+        }
+        let path = String::from_utf8_lossy(&found.stdout).trim().to_owned();
+        if path.is_empty() { return Err("no Visual Studio installation with C++ Build Tools was found".into()); }
+        PathBuf::from(path)
+    };
+    let vcvars = install.join(r"VC\Auxiliary\Build\vcvarsall.bat");
+    if !vcvars.is_file() {
+        return Err(format!("Visual Studio is installed at {}, but vcvarsall.bat is missing; install the C++ Build Tools workload", install.display()));
+    }
+    let script = format!("call \"{}\" x64 >nul && set", vcvars.display());
+    use std::os::windows::process::CommandExt;
+    let configured = Command::new("cmd.exe")
+        .args(["/d", "/c"])
+        .raw_arg(&script)
+        .output()
+        .map_err(|e| format!("cannot initialize the MSVC environment using {}: {e}", vcvars.display()))?;
+    if !configured.status.success() {
+        return Err(format!("MSVC environment setup failed: {}", String::from_utf8_lossy(&configured.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&configured.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('=').filter(|(key, _)| !key.is_empty()).map(|(key, value)| (key.to_owned(), value.to_owned())))
+        .collect())
+}
+
 // Keep the native runtime in the compiler binary, just like the bundled
-// std/*.ts modules. The linker still uses GCC, so materialize the embedded C
-// source in /tmp for the duration of the link instead of depending on the
-// user's current directory or the source checkout being present.
+// std/*.ts modules. Materialize it in a per-build temp directory so builds do
+// not depend on the current directory or source checkout.
+#[cfg(not(windows))]
 const EMBEDDED_RUNTIME_C: &str = include_str!("../runtime.c");
+#[cfg(windows)]
+const EMBEDDED_RUNTIME_LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nexa_runtime.lib"));
 
 /// A per-invocation scratch directory for the object and materialized runtime.
 /// Creating the directory atomically prevents concurrent compiler processes
@@ -575,7 +617,11 @@ fn run() -> Result<(), String> {
     if raw.is_empty() { return Err("usage: nexa [build] [--debug] <source.ts> [-o executable]".into()); }
     let debug = raw.iter().any(|x| x == "--debug");
     let source = raw.iter().find(|x| !x.starts_with('-') && *x != "build").ok_or_else(|| "missing TypeScript source file".to_string())?.clone();
-    let out = raw.iter().position(|x| x == "-o").and_then(|i| raw.get(i + 1)).cloned().unwrap_or_else(|| "a.out".into());
+    let mut out = raw.iter().position(|x| x == "-o").and_then(|i| raw.get(i + 1)).cloned().unwrap_or_else(|| {
+        if cfg!(windows) { "a.exe".into() } else { "a.out".into() }
+    });
+    // Normalize Windows output names to the platform executable extension.
+    if cfg!(windows) && Path::new(&out).extension().is_none() { out.push_str(".exe"); }
     let flat = modules::resolve_and_flatten(Path::new(&source))?;
     let (externs, clean) = extract_extern_blocks(&flat.code)?;
     let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean)?)?;
@@ -584,8 +630,6 @@ fn run() -> Result<(), String> {
     let (classes, interfaces, functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
     let mut functions = monomorphize(functions)?;
     inject_global_init(&mut functions, &globals);
-    let ir = ir::lower_program(&functions);
-    if env::var_os("NEXA_DUMP_IR").is_some() { eprintln!("{ir}"); }
     let mut c = Compiler::new()?;
     c.register_class_layouts(&classes)?;
     c.register_interface_layouts(&interfaces)?;
@@ -593,16 +637,34 @@ fn run() -> Result<(), String> {
     c.compile(&classes, &functions, &globals)?;
     let obj = c.m.finish();
     let build_temp = BuildTempDir::new()?;
-    let objpath = build_temp.path.join("nexa.o");
+    let objpath = build_temp.path.join(if cfg!(windows) { "nexa.obj" } else { "nexa.o" });
     fs::write(&objpath, obj.emit().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let runtime_path = build_temp.path.join("runtime.c");
-    fs::write(&runtime_path, EMBEDDED_RUNTIME_C).map_err(|e| format!("cannot materialize embedded runtime: {e}"))?;
-    let mut gcc = Command::new("gcc");
-    gcc.arg(&objpath).arg(&runtime_path);
-    if debug { gcc.arg("-g"); }
-    gcc.args(["-o", &out]);
-    let status = gcc.status().map_err(|e| e.to_string())?;
-    if !status.success() { return Err("link failed".into()); }
+    #[cfg(windows)]
+    let status = {
+        let runtime_path = build_temp.path.join("nexa_runtime.lib");
+        fs::write(&runtime_path, EMBEDDED_RUNTIME_LIB).map_err(|e| format!("cannot materialize embedded Windows runtime: {e}"))?;
+        let mut msvc = Command::new(env::var_os("CC").unwrap_or_else(|| "cl.exe".into()));
+        if env::var_os("CC").is_none() {
+            let dev_env = msvc_build_environment().map_err(|e| format!("cannot initialize MSVC: {e}"))?;
+            msvc.envs(dev_env);
+        }
+        msvc.arg("/nologo").arg(&objpath).arg(&runtime_path);
+        if debug { msvc.arg("/Zi"); }
+        msvc.arg(format!("/Fe:{out}")).arg("/link");
+        msvc.args(["kernel32.lib", "user32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib", "/defaultlib:msvcrt"]);
+        msvc.status().map_err(|e| format!("cannot start MSVC compiler/linker (run from a Visual Studio developer environment or set CC): {e}"))?
+    };
+    #[cfg(not(windows))]
+    let status = {
+        let runtime_path = build_temp.path.join("runtime.c");
+        fs::write(&runtime_path, EMBEDDED_RUNTIME_C).map_err(|e| format!("cannot materialize embedded runtime: {e}"))?;
+        let mut gcc = Command::new(env::var_os("CC").unwrap_or_else(|| "gcc".into()));
+        gcc.arg(&objpath).arg(&runtime_path);
+        if debug { gcc.arg("-g"); }
+        gcc.args(["-o", &out]);
+        gcc.status().map_err(|e| format!("cannot start GCC (set CC to your C compiler): {e}"))?
+    };
+    if !status.success() { return Err("native link failed; check that a host C compiler and required system libraries are installed".into()); }
     println!("built {out}{}", if debug { " (debug symbols enabled; source-line DWARF pending)" } else { "" });
     Ok(())
 }

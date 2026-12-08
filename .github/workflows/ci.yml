@@ -21,24 +21,10 @@ jobs:
 
       # --- Platform-specific setup ---
 
-      # Windows: MinGW-w64 provides gcc, which the nexa linker hardcodes.
-      # MSVC would require changing the linker command in source; MinGW is
-      # the least-friction path for now.
-      - name: Install MinGW-w64 (Windows only)
+      # Put MSVC compiler/linker tools on PATH for Windows native builds.
+      - name: Set up MSVC developer environment (Windows only)
         if: runner.os == 'Windows'
-        uses: bwoodsend/setup-winlibs-action@v1.16
-
-      # The nexa compiler writes an intermediate object file to /tmp/nexa.o
-      # then shells out to `gcc /tmp/nexa.o runtime.c -o <out>`.
-      # On Windows /tmp doesn't exist; Rust resolves it to <drive_root>/tmp,
-      # so we must create that directory using pwsh (not bash, which would
-      # create the MSYS2 temp dir instead).
-      - name: Create /tmp for nexa object files (Windows only)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $drive = (Get-Location).Drive.Root
-          New-Item -ItemType Directory -Path "${drive}tmp" -Force | Out-Null
+        uses: ilammy/msvc-dev-cmd@v1
 
       # --- Build and test ---
 
@@ -59,9 +45,7 @@ jobs:
       # display server to run — none of which are available in headless CI.
       # They are covered by the manual build_gtk.sh workflow instead.
       #
-      # Windows note: MinGW's gcc silently appends .exe to output names
-      # when no extension is given, so binaries become <name>.exe. The
-      # bash shell on Windows resolves this transparently via CreateProcess.
+      # Windows builds use MSVC from the developer environment above.
 
       - name: Compile and run examples
         shell: bash
@@ -82,7 +66,7 @@ jobs:
 
           # build_and_run <source.ts> <output_name> [stdin_input]
           #
-          # Compiles the .ts to a native binary via nexa + gcc, then runs it.
+          # Compiles the .ts to a native binary via nexa, then runs it.
           # If stdin_input is provided it is echoed into the binary's stdin.
           #
           # Nexa programs return a number from main() which becomes the

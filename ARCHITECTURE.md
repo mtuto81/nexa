@@ -3,8 +3,8 @@
 ## Core representation strategy
 
 Nexa uses type-directed monomorphization. The Rust type checker annotates the
-SSA IR with concrete types, and Cranelift receives raw machine values whenever
-the type is fully known:
+Nexa lowering AST with concrete types, and Cranelift receives raw machine
+values whenever the type is fully known:
 
 ```text
 number  → i64/f64 machine value
@@ -36,7 +36,7 @@ code pointer + environment pointer
 ```
 
 The capture analysis runs before Cranelift lowering. Non-captured locals remain
-ordinary SSA values or stack slots. Captured mutable locals are placed in
+ordinary local values or stack slots. Captured mutable locals are placed in
 heap cells shared by the enclosing function and closure environment, preserving
 TypeScript/JavaScript capture-by-reference behavior.
 
@@ -50,11 +50,9 @@ for cycles and general TypeScript object behavior.
 
 ## Implementation order
 
-1. Add a type field to every SSA value and lower monomorphic `number` and
-   `boolean` instructions directly to Cranelift machine values.
-2. Add typed function signatures and reject accidental boxed/typed crossings.
-3. Add `Value` boxing only for `any` and dynamic boundaries.
-4. Add fixed-layout classes and typed field offsets.
-5. Add capture analysis and heap environments for closures.
-6. Introduce the heap API and then choose reference counting versus tracing GC
+1. Add typed function signatures and reject accidental boxed/typed crossings.
+2. Add `Value` boxing only for `any` and dynamic boundaries.
+3. Add fixed-layout classes and typed field offsets.
+4. Add capture analysis and heap environments for closures.
+5. Introduce the heap API and then choose reference counting versus tracing GC
    based on real Nexa allocation patterns.

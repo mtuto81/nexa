@@ -44,24 +44,17 @@ and template-literal type programming.
 The pipeline is:
 
 ```text
-SWC TypeScript AST → Nexa type checking → type erasure → native typed IR → Cranelift
+SWC TypeScript AST → Nexa type checking → Nexa lowering AST → Cranelift
 ```
 
 Types affect diagnostics and overload/signature decisions, but they do not
 survive into the native runtime unless a feature explicitly needs runtime type
 information.
 
-Nexa now has a small typed SSA-style IR with value IDs, basic blocks,
-concrete `Number`/`Boolean`/`String`/`Any`/`Void` value types, arithmetic,
-calls, prints, returns, and reserved phi nodes. Inspect it while compiling with:
-
-```sh
-NEXA_DUMP_IR=1 cargo run -- examples/typed.ts -o /tmp/nexa-app
-```
-
-The current Cranelift backend still consumes the temporary lowering AST; the
-IR is the migration seam for the next backend step. Control-flow block and phi
-construction are intentionally next.
+The compiler currently lowers the checked SWC module into Nexa's lowering AST,
+which Cranelift consumes directly. The shared `ir` module contains type
+definitions used by the checker and lowering code; it is not an SSA IR or a
+code-generation stage.
 
 ## Current subset
 
@@ -99,8 +92,8 @@ until inference and boxed-value lowering are implemented.
 - Rust 1.97 and Cargo
 - Cranelift 0.125 (`codegen`, `frontend`, `module`, `object`)
 - SWC 45 (`swc_ecma_parser`, `swc_ecma_ast`, `swc_common`)
-- GCC for final linking
-- The host Linux C runtime for `printf`
+- GCC for Linux linking; Rust and MSVC (Visual Studio C++ Build Tools) for Windows runtime and linking
+- A host C runtime and the platform socket library (Windows: `ws2_32`)
 
 ## Next architectural step
 
@@ -113,7 +106,7 @@ strings, followed by conditionals and loops.
 The platform direction is:
 
 ```text
-TypeScript source → Nexa type checker → native typed IR → Cranelift/GCC → Linux executable
+TypeScript source → Nexa type checker → Nexa lowering AST → Cranelift + host runtime/linker → host executable
 ```
 
 The standard library will be native-focused: filesystem, processes, sockets,
