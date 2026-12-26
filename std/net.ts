@@ -9,7 +9,7 @@
 import * as mem from "std/mem";
 import * as sys from "std/sys";
 
-export function sockaddrIn(port: number, addr: number): Pointer {
+export function sockaddrIn(port: i64, addr: i64): Pointer {
   let out: Pointer = mem.alloc(16);
   std.store16(out, sys.AF_INET);
   std.store16(std.ptrAdd(out, 2), ((port % 256) * 256) + ((port / 256) % 256));
@@ -17,38 +17,38 @@ export function sockaddrIn(port: number, addr: number): Pointer {
   return out;
 }
 
-export function socket(domain: number, ctype: number, protocol: number): number {
+export function socket(domain: i64, ctype: i64, protocol: i64): i64 {
   return sys.sysSocket(domain, ctype, protocol);
 }
 
-export function setSockOpt(fd: number, level: number, option: number, value: Pointer, length: number): number {
+export function setSockOpt(fd: i64, level: i64, option: i64, value: Pointer, length: i64): i64 {
   return sys.sysSetsockopt(fd, level, option, value, length);
 }
 
-export function bind(fd: number, addr: Pointer, len: number): number {
+export function bind(fd: i64, addr: Pointer, len: i64): i64 {
   return sys.sysBind(fd, addr, len);
 }
 
-export function listen(fd: number, backlog: number): number {
+export function listen(fd: i64, backlog: i64): i64 {
   return sys.sysListen(fd, backlog);
 }
 
-export function accept(fd: number): number {
+export function accept(fd: i64): i64 {
   return sys.sysAccept(fd);
 }
 
-export function recv(fd: number, buf: Pointer, n: number, flags: number): number {
+export function recv(fd: i64, buf: Pointer, n: i64, flags: i64): i64 {
   return sys.sysRecv(fd, buf, n, flags);
 }
 
-export function send(fd: number, buf: Pointer, n: number, flags: number): number {
+export function send(fd: i64, buf: Pointer, n: i64, flags: i64): i64 {
   return sys.sysSend(fd, buf, n, flags);
 }
 
-export function close(fd: number): number {
+export function close(fd: i64): i64 {
   return sys.sysClose(fd);
 }
 
-export function connect(fd: number, addr: Pointer, len: number): number {
+export function connect(fd: i64, addr: Pointer, len: i64): i64 {
   return sys.sysConnect(fd, addr, len);
 }

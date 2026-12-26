@@ -4,7 +4,7 @@ use crate::ir;
 use crate::{Expr, Fun, Stmt, leak_str};
 
 #[derive(Clone, Debug)]
-pub enum Tok { Id(String), Num(i64), FNum(f64), Str(Vec<u8>), True, False, Plus, Minus, Star, Slash, Percent, Eq, EqEq, NotEq, Lt, Le, Gt, Ge, Bang, And, Or, Colon, Dot, Arrow, LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Semi, Eof }
+pub enum Tok { Id(String), Num(i64), UNum(u64), FNum(f64), Str(Vec<u8>), True, False, Plus, Minus, Star, Slash, Percent, Eq, EqEq, NotEq, Lt, Le, Gt, Ge, Bang, And, Or, Colon, Dot, Arrow, LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Semi, Eof }
 
 pub fn lex(s: &str) -> Result<Vec<Tok>, String> {
     lex_with_positions(s).map(|(tokens, _)| tokens).map_err(|(_, error)| error)
@@ -50,8 +50,14 @@ pub fn lex_with_positions(s: &str) -> Result<(Vec<Tok>, Vec<usize>), (usize, Str
                     let value = s[j..i].parse().map_err(|_| (j, format!("invalid float literal `{}`", &s[j..i])))?;
                     emit!(Tok::FNum(value), j);
                 } else {
-                    let value = s[j..i].parse().unwrap();
-                    emit!(Tok::Num(value), j);
+                    let literal = &s[j..i];
+                    if let Ok(value) = literal.parse::<i64>() {
+                        emit!(Tok::Num(value), j);
+                    } else if let Ok(value) = literal.parse::<u64>() {
+                        emit!(Tok::UNum(value), j);
+                    } else {
+                        return Err((j, format!("integer literal `{literal}` is outside the u64 range")));
+                    }
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => { let j = i; while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; } emit!(match &s[j..i] { "true" => Tok::True, "false" => Tok::False, x => Tok::Id(x.into()) }, j); }
@@ -66,7 +72,7 @@ pub fn lex_with_positions(s: &str) -> Result<(Vec<Tok>, Vec<usize>), (usize, Str
     emit!(Tok::Eof, b.len()); Ok((out, positions))
 }
 
-pub fn resolve_ty_name(name: &str) -> Result<ir::IrType, String> { match name { "number" => Ok(ir::IrType::Number), "string" => Ok(ir::IrType::String), "boolean" => Ok(ir::IrType::Boolean), "Pointer" => Ok(ir::IrType::Pointer), other => Ok(ir::IrType::Class(leak_str(other))) } }
+pub fn resolve_ty_name(name: &str) -> Result<ir::IrType, String> { match name { "number" => Ok(ir::IrType::Number), "i64" => Ok(ir::IrType::I64), "u64" => Ok(ir::IrType::U64), "string" => Ok(ir::IrType::String), "boolean" => Ok(ir::IrType::Boolean), "Pointer" => Ok(ir::IrType::Pointer), other => Ok(ir::IrType::Class(leak_str(other))) } }
 
 pub struct Parser { pub t: Vec<Tok>, pub positions: Vec<usize>, pub p: usize, pub unsafe_depth: usize, pub extern_names: HashSet<String>, pub scope_type_param: Option<String>, pub obj_lit_index: usize, pub namespaces: HashMap<String, HashSet<String>> }
 impl Parser {
@@ -75,7 +81,7 @@ impl Parser {
     pub fn eat(&mut self) -> Tok { let x = self.t[self.p].clone(); self.p += 1; x }
     pub fn id(&mut self) -> Result<String, String> { match self.eat() { Tok::Id(x) => Ok(x), x => Err(format!("expected identifier, got {x:?}")) } }
     pub fn expect(&mut self, f: fn(&Tok) -> bool, msg: &str) -> Result<(), String> { if f(self.peek()) { self.eat(); Ok(()) } else { Err(msg.into()) } }
-    pub fn annotation(&mut self, type_param: Option<&str>) -> Result<Option<ir::IrType>, String> { if matches!(self.peek(), Tok::Colon) { self.eat(); if matches!(self.peek(), Tok::LParen) { self.eat(); if matches!(self.peek(), Tok::RParen) { self.eat(); self.expect(|x| matches!(x, Tok::Arrow), "expected => in closure type")?; let ret = self.id()?; if ret != "number" { return Err("Nexa v1 closures must return number".into()); } return Ok(Some(ir::IrType::ClosureNumber)); } else if matches!(self.peek(), Tok::LParen) { self.eat(); self.expect(|x| matches!(x, Tok::RParen), "Nexa v1 closure types take no arguments")?; self.expect(|x| matches!(x, Tok::Arrow), "expected => in closure type")?; let ret = self.id()?; if ret != "number" { return Err("Nexa v1 closures must return number".into()); } self.expect(|x| matches!(x, Tok::RParen), "expected ) in closure type")?; return Ok(Some(ir::IrType::ClosureNumber)); } else { return Err("Nexa v1 closure types take no arguments".into()); } } let ty = self.id()?; if Some(ty.as_str()) == type_param { return Ok(Some(ir::IrType::TParam)); } let array = if matches!(self.peek(), Tok::LBracket) { self.eat(); self.expect(|x| matches!(x, Tok::RBracket), "expected ] in type annotation")?; true } else { false }; return Ok(Some(if array { match ty.as_str() { "number" => ir::IrType::NumberArray, "f32" => ir::IrType::Float32Array, "f64" => ir::IrType::Float64Array, _ => return Err(format!("invalid array element type `{ty}`; supported: number, f32, f64")) } } else { match ty.as_str() { "number" => ir::IrType::Number, "f32" => ir::IrType::F32, "f64" => ir::IrType::F64, "string" => ir::IrType::String, "boolean" => ir::IrType::Boolean, "void" => ir::IrType::Void, "any" => ir::IrType::Any, "Pointer" => ir::IrType::Pointer, _ => ir::IrType::Class(leak_str(&ty)) } })); } Ok(None) }
+    pub fn annotation(&mut self, type_param: Option<&str>) -> Result<Option<ir::IrType>, String> { if matches!(self.peek(), Tok::Colon) { self.eat(); if matches!(self.peek(), Tok::LParen) { self.eat(); if matches!(self.peek(), Tok::RParen) { self.eat(); self.expect(|x| matches!(x, Tok::Arrow), "expected => in closure type")?; let ret = self.id()?; if ret != "number" { return Err("Nexa v1 closures must return number".into()); } return Ok(Some(ir::IrType::ClosureNumber)); } else if matches!(self.peek(), Tok::LParen) { self.eat(); self.expect(|x| matches!(x, Tok::RParen), "Nexa v1 closure types take no arguments")?; self.expect(|x| matches!(x, Tok::Arrow), "expected => in closure type")?; let ret = self.id()?; if ret != "number" { return Err("Nexa v1 closures must return number".into()); } self.expect(|x| matches!(x, Tok::RParen), "expected ) in closure type")?; return Ok(Some(ir::IrType::ClosureNumber)); } else { return Err("Nexa v1 closure types take no arguments".into()); } } let ty = self.id()?; if Some(ty.as_str()) == type_param { return Ok(Some(ir::IrType::TParam)); } let array = if matches!(self.peek(), Tok::LBracket) { self.eat(); self.expect(|x| matches!(x, Tok::RBracket), "expected ] in type annotation")?; true } else { false }; return Ok(Some(if array { match ty.as_str() { "number" => ir::IrType::NumberArray, "string" => ir::IrType::StringArray, "f32" => ir::IrType::Float32Array, "f64" => ir::IrType::Float64Array, _ => return Err(format!("invalid array element type `{ty}`; supported: number, string, f32, f64")) } } else { match ty.as_str() { "number" => ir::IrType::Number, "i64" => ir::IrType::I64, "u64" => ir::IrType::U64, "f32" => ir::IrType::F32, "f64" => ir::IrType::F64, "string" => ir::IrType::String, "boolean" => ir::IrType::Boolean, "void" => ir::IrType::Void, "any" => ir::IrType::Any, "Pointer" => ir::IrType::Pointer, _ => ir::IrType::Class(leak_str(&ty)) } })); } Ok(None) }
     pub fn expr(&mut self) -> Result<Expr, String> { self.or() }
     fn or(&mut self) -> Result<Expr, String> { self.bin(Self::and, &["||"]) }
     fn and(&mut self) -> Result<Expr, String> { self.bin(Self::compare, &["&&"]) }
@@ -100,6 +106,7 @@ impl Parser {
             }
             Tok::Id(name) => Expr::Var(name),
             Tok::Num(x) => Expr::Num(x),
+            Tok::UNum(x) => Expr::UNum(x),
             Tok::FNum(x) => Expr::FNum(x),
             Tok::True => Expr::Bool(true),
             Tok::False => Expr::Bool(false),
@@ -181,7 +188,7 @@ return Err(format!("namespace `{obj_name}` does not export `{field}` (exported: 
                 } else if let Expr::FieldAccess(base, sub) = &x {
                     let is_std_process = matches!(&**base, Expr::Var(oname) if oname == "std")
                         && sub == "process"
-                        && matches!(field.as_str(), "exec1" | "exec2" | "pipe" | "pipeReadFd" | "pipeWriteFd");
+                        && matches!(field.as_str(), "exec1" | "exec2" | "args" | "env" | "run" | "spawn" | "waitChild" | "pipe" | "pipeReadFd" | "pipeWriteFd");
                     if is_std_process {
                         x = Expr::Call(format!("std.process.{field}"), args);
                     } else {
@@ -274,10 +281,14 @@ return Err(format!("namespace `{obj_name}` does not export `{field}` (exported: 
                         class_name = member;
                     }
                 }
+                let mut array_element = None;
                 if matches!(self.peek(), Tok::Lt)
                     && matches!(self.t.get(self.p + 1), Some(Tok::Id(_)))
                     && matches!(self.t.get(self.p + 2), Some(Tok::Gt)) {
                     self.eat();
+                    if class_name == "Array" {
+                        if let Some(Tok::Id(elem)) = self.t.get(self.p) { array_element = Some(elem.clone()); }
+                    }
                     self.eat();
                     self.eat();
                 }
@@ -290,6 +301,9 @@ return Err(format!("namespace `{obj_name}` does not export `{field}` (exported: 
                     }
                 }
                 self.expect(|x| matches!(x, Tok::RParen), "expected )")?;
+                if class_name == "Array" {
+                    if array_element.as_deref() == Some("string") { class_name.push_str("<string>"); }
+                }
                 Ok(Expr::New(class_name, args))
             }
             Tok::Id(name) if name == "this" => {

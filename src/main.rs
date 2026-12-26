@@ -4,11 +4,16 @@ use swc_ecma_parser::{lexer::Lexer, Parser as SwcParser, StringInput, Syntax, Ts
 use std::{collections::{HashMap, HashSet}, env, fs, path::{Path, PathBuf}, process::Command};
 mod ir;
 mod modules;
+mod lowering;
+// The old lowering parser is retained only for its historical unit tests.
+// Production compilation consumes the checked SWC AST directly.
+#[cfg(test)]
 mod parser;
 mod stdlib;
 mod codegen;
 
-use parser::{lex, Parser, Tok};
+#[cfg(test)]
+use parser::{Parser, Tok};
 
 mod checker;
 use checker::check_module_with_externs;
@@ -182,6 +187,8 @@ fn match_brace(s: &str, open: usize) -> Result<usize, String> {
 fn extern_scalar_ty(name: &str, ret: bool) -> Result<Ty, String> {
     match name {
         "number" => Ok(Ty::Number),
+        "i64" => Ok(Ty::I64),
+        "u64" => Ok(Ty::U64),
         "boolean" => Ok(Ty::Boolean),
         "f32" => Ok(Ty::F32),
         "f64" => Ok(Ty::F64),
@@ -198,39 +205,47 @@ fn extern_scalar_ty(name: &str, ret: bool) -> Result<Ty, String> {
 }
 
 fn parse_extern_block(inner: &str) -> Result<Vec<(String, ExternSig)>, String> {
-    let toks = lex(inner)?;
-    let mut p = 0usize;
-    let peek = |p: usize| -> Option<&Tok> { toks.get(p) };
+    use swc_ecma_ast::{Decl, ModuleItem, Stmt, Pat, TsType, TsKeywordTypeKind};
+    fn scalar(ann: &swc_ecma_ast::TsTypeAnn, ret: bool) -> Result<Ty, String> {
+        let name = match &*ann.type_ann {
+            TsType::TsKeywordType(k) => match k.kind {
+                TsKeywordTypeKind::TsNumberKeyword => "number",
+                TsKeywordTypeKind::TsBooleanKeyword => "boolean",
+                TsKeywordTypeKind::TsStringKeyword => "string",
+                TsKeywordTypeKind::TsVoidKeyword => "void",
+                _ => return Err("unsupported extern type".into()),
+            },
+            TsType::TsTypeRef(r) if r.type_params.is_none() => match &r.type_name {
+                swc_ecma_ast::TsEntityName::Ident(i) => return extern_scalar_ty(i.sym.as_ref(), ret),
+                _ => return Err("extern types must be simple names".into()),
+            },
+            _ => return Err("extern types must be simple names".into()),
+        };
+        extern_scalar_ty(name, ret)
+    }
+    let cm: Lrc<SourceMap> = Default::default();
+    let file = cm.new_source_file(FileName::Custom("<extern>".into()).into(), inner.to_string());
+    let lexer = Lexer::new(Syntax::Typescript(TsSyntax::default()), EsVersion::latest(), StringInput::from(&*file), None);
+    let mut parser = SwcParser::new_from(lexer);
+    let module = parser.parse_module().map_err(|e| format!("invalid extern declaration: {e:?}"))?;
+    if let Some(e) = parser.take_errors().into_iter().next() { return Err(format!("invalid extern declaration: {e:?}")); }
     let mut out = Vec::new();
-    while !matches!(peek(p), None | Some(Tok::Eof)) {
-        if !matches!(peek(p), Some(Tok::Id(k)) if k == "function") { return Err("extern \"C\" blocks may contain only function signatures".into()); }
-        p += 1;
-        let name = match peek(p) { Some(Tok::Id(n)) => n.clone(), _ => return Err("expected function name in extern declaration".into()) };
-        p += 1;
-        if !matches!(peek(p), Some(Tok::LParen)) { return Err(format!("expected ( after extern function {name}")); }
-        p += 1;
-        let mut params = Vec::new();
-        if !matches!(peek(p), Some(Tok::RParen)) {
-            loop {
-                if !matches!(peek(p), Some(Tok::Id(_))) { return Err(format!("expected parameter name in extern function {name}")); }
-                p += 1;
-                if !matches!(peek(p), Some(Tok::Colon)) { return Err(format!("extern parameters require type annotations in {name}")); }
-                p += 1;
-                let t = match peek(p) { Some(Tok::Id(t)) => t.clone(), _ => return Err(format!("extern parameters require type annotations in {name}")) };
-                p += 1;
-                params.push(extern_scalar_ty(&t, false)?);
-                match peek(p) { Some(Tok::Comma) => p += 1, Some(Tok::RParen) => break, _ => return Err(format!("expected , or ) in extern function {name}")) }
-            }
+    for item in module.body {
+        let ModuleItem::Stmt(Stmt::Decl(Decl::Fn(f))) = item else {
+            return Err("extern \"C\" blocks may contain only function signatures".into());
+        };
+        if f.function.body.is_some() || f.function.type_params.is_some() {
+            return Err("extern functions must be non-generic signatures without bodies".into());
         }
-        p += 1;
-        if !matches!(peek(p), Some(Tok::Colon)) { return Err(format!("extern function {name} requires a return type annotation")); }
-        p += 1;
-        let r = match peek(p) { Some(Tok::Id(t)) => t.clone(), _ => return Err(format!("extern function {name} requires a return type annotation")) };
-        p += 1;
-        let ret = extern_scalar_ty(&r, true)?;
-        if !matches!(peek(p), Some(Tok::Semi)) { return Err(format!("expected ; after extern declaration of {name}")); }
-        p += 1;
-        out.push((name, ExternSig { params, ret }));
+        let name = f.ident.sym.to_string();
+        let mut params = Vec::new();
+        for p in &f.function.params {
+            let Pat::Ident(i) = &p.pat else { return Err(format!("extern parameter in {name} must be an identifier")); };
+            let ann = i.type_ann.as_deref().ok_or_else(|| format!("extern parameters require type annotations in {name}"))?;
+            params.push(scalar(ann, false)?);
+        }
+        let ann = f.function.return_type.as_deref().ok_or_else(|| format!("extern function {name} requires a return type annotation"))?;
+        out.push((name, ExternSig { params, ret: scalar(ann, true)? }));
     }
     Ok(out)
 }
@@ -309,7 +324,7 @@ pub(crate) fn blank_defer_markers(source: &str) -> Result<String, String> {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Expr {
-    Num(i64), FNum(f64), Bool(bool), Str(Vec<u8>), Array(Vec<Expr>),
+    Num(i64), UNum(u64), FNum(f64), Bool(bool), Str(Vec<u8>), Array(Vec<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Var(String),
     FieldAccess(Box<Expr>, String),
@@ -383,9 +398,10 @@ fn inject_global_init(functions: &mut Vec<Fun>, globals: &[GlobalDecl]) {
     }
 }
 
-fn ty_tag(ty: ir::IrType) -> String { match ty { ir::IrType::Number => "number".into(), ir::IrType::Boolean => "boolean".into(), ir::IrType::String => "string".into(), ir::IrType::Pointer => "Pointer".into(), ir::IrType::NumberArray => "numberArray".into(), ir::IrType::Float32Array => "f32Array".into(), ir::IrType::Float64Array => "f64Array".into(), ir::IrType::F32 => "f32".into(), ir::IrType::F64 => "f64".into(), ir::IrType::ClosureNumber => "closureNumber".into(), ir::IrType::Void => "void".into(), ir::IrType::Any => "any".into(), ir::IrType::TParam => "TParam".into(), ir::IrType::Class(name) => format!("class.{name}") } }
+fn ty_tag(ty: ir::IrType) -> String { match ty { ir::IrType::Number => "number".into(), ir::IrType::I64 => "i64".into(), ir::IrType::U64 => "u64".into(), ir::IrType::Boolean => "boolean".into(), ir::IrType::String => "string".into(), ir::IrType::Pointer => "Pointer".into(), ir::IrType::NumberArray => "numberArray".into(), ir::IrType::StringArray => "stringArray".into(), ir::IrType::Float32Array => "f32Array".into(), ir::IrType::Float64Array => "f64Array".into(), ir::IrType::F32 => "f32".into(), ir::IrType::F64 => "f64".into(), ir::IrType::ClosureNumber => "closureNumber".into(), ir::IrType::Void => "void".into(), ir::IrType::Any => "any".into(), ir::IrType::TParam => "TParam".into(), ir::IrType::Class(name) => format!("class.{name}") } }
 
 fn main() { if let Err(e) = run() { eprintln!("nexa: {e}"); std::process::exit(1); } }
+#[cfg(test)]
 fn strip_top_level_entry_call(source: &str) -> String {
     let mut out = source.as_bytes().to_vec();
     let mut start = 0;
@@ -401,15 +417,18 @@ fn strip_top_level_entry_call(source: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| source.to_string())
 }
 
+#[cfg(test)]
 fn parse_nexa(source: &str) -> Result<(Vec<ClassDecl>, Vec<InterfaceDecl>, Vec<Fun>, Vec<GlobalDecl>), String> {
     let (externs, clean) = extract_extern_blocks(source)?;
     parse_nexa_with_externs(&clean, &externs)
 }
 
+#[cfg(test)]
 fn parse_nexa_with_externs(source: &str, externs: &HashMap<String, ExternSig>) -> Result<(Vec<ClassDecl>, Vec<InterfaceDecl>, Vec<Fun>, Vec<GlobalDecl>), String> {
     parse_nexa_with_externs_and_ns(source, externs, &HashMap::new())
 }
 
+#[cfg(test)]
 fn parse_nexa_with_externs_and_ns(source: &str, externs: &HashMap<String, ExternSig>, namespaces: &HashMap<String, HashSet<String>>) -> Result<(Vec<ClassDecl>, Vec<InterfaceDecl>, Vec<Fun>, Vec<GlobalDecl>), String> {
     let lowered_src = strip_top_level_entry_call(source);
     let (tokens, positions) = parser::lex_with_positions(&lowered_src).map_err(|(offset, error)| checker::diagnostic_at_current_offset(offset, error))?;
@@ -526,7 +545,7 @@ fn parse_nexa_with_externs_and_ns(source: &str, externs: &HashMap<String, Extern
             classes.push(ClassDecl { name, fields, constructor, methods });
         } else if matches!(p.peek(), Tok::Id(k) if k == "let" || k == "const") {
             if let Stmt::Let(n, annotation, e) = p.stmt()? {
-                let ty = annotation.filter(|t| matches!(t, ir::IrType::Number | ir::IrType::Boolean | ir::IrType::String | ir::IrType::F32 | ir::IrType::F64)).ok_or_else(|| format!("top-level global `{n}` requires an explicit number, boolean, string, f32, or f64 type annotation"))?;
+                let ty = annotation.filter(|t| matches!(t, ir::IrType::Number | ir::IrType::I64 | ir::IrType::U64 | ir::IrType::Boolean | ir::IrType::String | ir::IrType::F32 | ir::IrType::F64)).ok_or_else(|| format!("top-level global `{n}` requires an explicit numeric, boolean, or string type annotation"))?;
                 globals.push(GlobalDecl { name: n, ty, init: e });
             } else {
                 return Err("internal: expected a let/const declaration at top level".into());
@@ -617,7 +636,7 @@ fn rewrite_generic_calls_expr(e: &mut Expr, pending: &mut Vec<(String, ir::IrTyp
         Expr::Array(elems) => for a in elems.iter_mut() { rewrite_generic_calls_expr(a, pending, subst)?; },
         Expr::ObjectLiteral(_, fields) => for (_, v) in fields.iter_mut() { rewrite_generic_calls_expr(v, pending, subst)?; },
         Expr::Closure(body) => rewrite_generic_calls(body, pending, subst)?,
-        Expr::Num(_) | Expr::FNum(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) => {}
+        Expr::Num(_) | Expr::UNum(_) | Expr::FNum(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) => {}
     }
     Ok(())
 }
@@ -662,7 +681,7 @@ fn subst_expr(e: &mut Expr, ty: ir::IrType) {
         Expr::ObjectLiteral(_, fields) => for (_, v) in fields.iter_mut() { subst_expr(v, ty); },
         Expr::Closure(body) => subst_stmts(body, ty),
         Expr::CallClosure(callee) => subst_expr(callee, ty),
-        Expr::Num(_) | Expr::FNum(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) | Expr::CallGeneric(_, _, _) => {}
+        Expr::Num(_) | Expr::UNum(_) | Expr::FNum(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) | Expr::CallGeneric(_, _, _) => {}
     }
 }
 
@@ -680,12 +699,10 @@ fn run() -> Result<(), String> {
         (filename.clone(), source.clone(), flat_base.saturating_add(*offset as u32))
     }).collect());
     let inferred_returns = check_module_with_externs(&module, &externs, &flat.namespaces)?;
-    let (classes, interfaces, mut functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
-    apply_inferred_return_types(&mut functions, &inferred_returns);
+    let (classes, interfaces, functions, globals) =
+        lowering::lower(&module, flat_base, &clean, &externs, &flat.namespaces, &inferred_returns)?;
     let mut functions = monomorphize(functions)?;
     inject_global_init(&mut functions, &globals);
-    let ir = ir::lower_program(&functions);
-    if env::var_os("NEXA_DUMP_IR").is_some() { eprintln!("{ir}"); }
     let mut c = Compiler::new()?;
     c.register_class_layouts(&classes)?;
     c.register_interface_layouts(&interfaces)?;
@@ -706,6 +723,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_inferred_return_types(functions: &mut [Fun], inferred: &HashMap<String, Ty>) {
     for function in functions {
         if let Some(ty) = inferred.get(&function.name) {
@@ -801,12 +819,48 @@ mod safety_tests {
         assert!(custom_parser_error.starts_with("custom-parser.ts:2:1: error: "), "custom parser diagnostic lost its token location: {custom_parser_error}");
 
         let parser_entry = write_module(&dir, "parser.ts", "function main(): number {\n  return 0\n}\n");
-        let parser_error = build_error(&parser_entry).expect_err("the Nexa parser requires explicit statement terminators");
-        assert!(parser_error.contains("parser.ts:3:1: error: expected ;"), "custom parser error lost its source location: {parser_error}");
+        assert_eq!(build_and_run(&parser_entry).expect("SWC automatic semicolon insertion should survive lowering"), "");
 
         let top_level_call = write_module(&dir, "top-level-call.ts", "let a: f64 = 2.06666666;\nstd.log(a);\n");
         let top_level_error = build_error(&top_level_call).expect_err("executable statements belong inside main");
-        assert!(top_level_error.contains("top-level-call.ts:2:1: error: expected function"), "top-level parser error should point to the start of the statement: {top_level_error}");
+        assert!(top_level_error.contains("top-level-call.ts:2:1: error:"), "top-level diagnostic should point to the statement: {top_level_error}");
+    }
+
+    #[test]
+    fn checked_ast_lowering_preserves_syntax_and_rejects_unsupported_forms() {
+        let dir = scratch_dir("checked_ast_lowering");
+        let entry = write_module(&dir, "main.ts", "
+            function main(): number {
+              let message: string = 'checked AST'
+              defer { std.log(2); }
+              std.log(message)
+              return 0
+            }
+        ");
+        assert_eq!(build_and_run(&entry).expect("checked AST should lower"), "checked AST\n2\n");
+
+        let unsafe_call = write_module(&dir, "unsafe.ts", r#"
+            extern "C" { function malloc(size: i64): Pointer; }
+            function main(): number {
+              let p: Pointer = malloc(64);
+              return 0;
+            }
+        "#);
+        let error = build_error(&unsafe_call).expect_err("extern calls must still require unsafe");
+        assert!(error.contains("unsafe") && error.contains("malloc"), "{error}");
+
+        let initialized_field = write_module(&dir, "field.ts", r#"
+            class Point { x: number = 7; }
+            function main(): number { return 0; }
+        "#);
+        assert!(build_error(&initialized_field).is_err(), "unsupported field initializers must not be silently discarded");
+
+        let (_, _, functions, _, _) = checked_lower_for_test(
+            "function main(): number { unsafe { std.log(1); std.log(2); } return 0; }",
+            "unsafe-block",
+        );
+        assert!(matches!(&functions[0].body[0], Stmt::Block(stmts) if stmts.len() == 2),
+            "unsafe statement blocks must retain their scope in HIR");
     }
 
     #[test]
@@ -839,7 +893,7 @@ mod safety_tests {
     fn inference_rejects_mismatches_recursion_and_fallthrough() {
         let cases = [
             ("function f() { if (true) { return 1; } return \"x\"; }", "return types disagree"),
-            ("function f() { if (true) { return 1; } return 2.5 as f64; }", "return types disagree"),
+            ("function f() { if (true) { return 1; } return true; }", "return types disagree"),
             ("function f() { if (true) { return; } return 1; }", "bare and value returns disagree"),
             ("function f() { return f(); }", "cannot infer return type of ‘f’: recursive"),
             ("function f() { return g(); } function g() { return f(); }", "cannot infer return type"),
@@ -869,7 +923,7 @@ mod safety_tests {
     #[test]
     fn reachability_accepts_all_proven_non_fallthrough_paths() {
         let source = r#"
-            extern "C" { function exit(code: number): void; }
+            extern "C" { function exit(code: i64): void; }
             function bothBranches(flag: boolean) {
               if (flag) { return 1; } else { return 2; }
             }
@@ -998,19 +1052,19 @@ mod safety_tests {
     }
 
     #[test]
-    fn inferred_return_is_written_into_lowering_signature() {
-        fn ir_for(src: &str) -> String {
+    fn inferred_return_types_reach_codegen_and_match_explicit_annotations() {
+        fn value_return_type(src: &str) -> ir::IrType {
             let (externs, clean) = extract_extern_blocks(src).unwrap();
-            let module = parse_swc_module(&clean, "ir-equivalence.ts").unwrap();
+            let module = parse_swc_module(&clean, "return-type-equivalence.ts").unwrap();
             let inferred = check_module_with_externs(&module, &externs, &HashMap::new()).unwrap();
             let (_, _, mut functions, _globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &HashMap::new()).unwrap();
             apply_inferred_return_types(&mut functions, &inferred);
-            let functions = monomorphize(functions).unwrap();
-            ir::lower_program(&functions).to_string()
+            functions.into_iter().find(|f| f.name == "value").expect("value function exists").return_type
         }
         let inferred = "function value() { return 7; } function main(): number { console.log(value()); return 0; }";
         let explicit = "function value(): number { return 7; } function main(): number { console.log(value()); return 0; }";
-        assert_eq!(ir_for(inferred), ir_for(explicit));
+        assert_eq!(value_return_type(inferred), ir::IrType::Number);
+        assert_eq!(value_return_type(explicit), ir::IrType::Number);
         let dir = scratch_dir("inference_equivalence");
         let inferred_path = write_module(&dir, "inferred.ts", inferred);
         let explicit_path = write_module(&dir, "explicit.ts", explicit);
@@ -1062,7 +1116,6 @@ mod safety_tests {
               return 0;
             }
         "#;
-        assert_eq!(ir_for(inferred_all), ir_for(explicit_all));
         let inferred_all_path = write_module(&dir, "all-inferred.ts", inferred_all);
         let explicit_all_path = write_module(&dir, "all-explicit.ts", explicit_all);
         assert_eq!(build_and_run(&inferred_all_path).unwrap(), build_and_run(&explicit_all_path).unwrap());
@@ -1093,6 +1146,38 @@ mod safety_tests {
             f.param_types.iter().any(|t| *t == ir::IrType::Any)
                 || f.return_type == ir::IrType::Any
         }));
+    }
+
+    #[test]
+    fn string_array_index_iteration_and_element_ownership() {
+        let source = r#"
+            extern "C" {
+              function nexa_live_strings(): i64;
+              function nexa_live_arrays(): i64;
+            }
+            function exercise(): void {
+              let words: string[] = new Array<string>(2);
+              words[0] = "first" + " item";
+              words[1] = "second";
+              let literal: string[] = ["literal", "values"];
+              console.log(literal[1]);
+              let saved: string = words[0];
+              words[0] = "replacement";
+              console.log(saved);
+              console.log(words.length);
+              for (const word of words) { console.log(word); }
+            }
+            function main(): number {
+              exercise();
+              console.log(unsafe { nexa_live_strings() });
+              console.log(unsafe { nexa_live_arrays() });
+              return 0;
+            }
+            main();
+        "#;
+        let (_, _, functions, _) = parse_nexa(source).expect("Nexa parse");
+        assert!(functions.iter().flat_map(|f| &f.body).any(|stmt| matches!(stmt, Stmt::Let(_, Some(ir::IrType::StringArray), Expr::New(name, _)) if name == "Array<string>")));
+        assert_eq!(build_and_run_prog_with_externs(source, "string-array"), "values\nfirst item\n2\nreplacement\nsecond\n0\n0\n");
     }
 
     #[test]
@@ -1157,7 +1242,7 @@ mod safety_tests {
     }
 
     fn build_and_run_prog(source: &str, tag: &str) -> String {
-        let (classes, _interfaces, functions, _globals) = parse_nexa(source).expect("parse nexa program");
+        let (classes, _interfaces, functions, _globals, _) = checked_lower_for_test(source, tag);
         let mut c = Compiler::new().expect("compiler init");
         c.declare_externs(&HashMap::new()).expect("no externs");
         c.compile(&classes, &functions, &[]).expect("compile program");
@@ -1174,24 +1259,27 @@ mod safety_tests {
         String::from_utf8_lossy(&output.stdout).to_string()
     }
 
+    fn checked_lower_for_test(source: &str, tag: &str) -> (Vec<ClassDecl>, Vec<InterfaceDecl>, Vec<Fun>, Vec<GlobalDecl>, HashMap<String, ExternSig>) {
+        let (externs, clean) = extract_extern_blocks(source).expect("extract externs");
+        let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean).expect("blank unsafe markers")).expect("blank defer markers");
+        let (module, base) = parse_swc_module_with_base(&swc_src, &format!("{tag}.ts")).expect("SWC parse");
+        let inferred = check_module_with_externs(&module, &externs, &HashMap::new()).expect("type check");
+        let (classes, interfaces, functions, globals) =
+            lowering::lower(&module, base, &clean, &externs, &HashMap::new(), &inferred).expect("lower checked AST");
+        (classes, interfaces, functions, globals, externs)
+    }
+
     fn compile_prog_with_externs(source: &str, tag: &str) -> String {
         compile_prog_with_externs_asan(source, tag, false)
     }
 
     fn compile_prog_with_externs_asan(source: &str, tag: &str, address_sanitizer: bool) -> String {
-        let (externs, clean) = extract_extern_blocks(source).expect("extract externs");
-        let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean).expect("blank unsafe markers"))
-            .expect("blank defer markers");
-        let module = parse_swc_module(&swc_src, &format!("{tag}.ts")).expect("SWC parse");
-        let inferred_returns = check_module_with_externs(&module, &externs, &HashMap::new()).expect("type check");
-        let (classes, interfaces, mut functions, _globals) =
-            parse_nexa_with_externs(&clean, &externs).expect("parse Nexa");
-        apply_inferred_return_types(&mut functions, &inferred_returns);
+        let (classes, interfaces, functions, globals, externs) = checked_lower_for_test(source, tag);
         let mut c = Compiler::new().expect("compiler init");
         c.register_class_layouts(&classes).expect("class layouts");
         c.register_interface_layouts(&interfaces).expect("interface layouts");
         c.declare_externs(&externs).expect("declare externs");
-        c.compile(&classes, &functions, &[]).expect("compile");
+        c.compile(&classes, &functions, &globals).expect("compile");
         let objpath = format!("/tmp/nexa_test_{tag}.o");
         fs::write(&objpath, c.m.finish().emit().expect("object emit")).expect("write object");
         let exe = format!("/tmp/nexa_test_{tag}");
@@ -1233,11 +1321,11 @@ mod safety_tests {
 
     const RC_COUNTER_EXTERN: &str = r#"
         extern "C" {
-          function nexa_live_closure_envs(): number;
-          function nexa_live_capture_cells(): number;
-          function nexa_live_strings(): number;
-          function nexa_live_arrays(): number;
-          function nexa_live_classes(): number;
+          function nexa_live_closure_envs(): i64;
+          function nexa_live_capture_cells(): i64;
+          function nexa_live_strings(): i64;
+          function nexa_live_arrays(): i64;
+          function nexa_live_classes(): i64;
         }
     "#;
 
@@ -1427,7 +1515,7 @@ mod safety_tests {
         ] {
             let source = format!(r#"
                 extern "C" {{
-                  function nexa_test_fail_alloc_after(successful_allocations: number): void;
+                  function nexa_test_fail_alloc_after(successful_allocations: i64): void;
                 }}
                 function makeCounter(): () => number {{
                   let count: number = 0;
@@ -1679,15 +1767,11 @@ mod safety_tests {
     }
 
     fn build_and_run_prog_with_c(source: &str, c_source: &str, tag: &str) -> String {
-        let (externs, clean) = extract_extern_blocks(source).expect("extract extern");
-        let swc_src = blank_unsafe_markers(&clean).expect("blank unsafe markers");
-        let module = parse_swc_module(&swc_src, &format!("{tag}.ts")).expect("swc parse");
-        check_module_with_externs(&module, &externs, &HashMap::new()).expect("type check");
-        let (classes, _interfaces, functions, _globals) = parse_nexa_with_externs(&clean, &externs).expect("parse nexa program with externs");
+        let (classes, _interfaces, functions, globals, externs) = checked_lower_for_test(source, tag);
         let mut c = Compiler::new().expect("compiler init");
         c.register_class_layouts(&classes).expect("register class layouts");
         c.declare_externs(&externs).expect("declare extern imports");
-        c.compile(&classes, &functions, &[]).expect("compile program");
+        c.compile(&classes, &functions, &globals).expect("compile program");
         let obj = c.m.finish();
         let objpath = format!("/tmp/nexa_test_{tag}.o");
         fs::write(&objpath, obj.emit().map_err(|e| e.to_string()).unwrap()).unwrap();
@@ -1713,9 +1797,8 @@ mod safety_tests {
             (filename.clone(), source.clone(), flat_base.saturating_add(*offset as u32))
         }).collect());
         let inferred = check_module_with_externs(&module, &externs, &flat.namespaces)?;
-        let (classes, interfaces, mut functions, globals) =
-            parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
-        apply_inferred_return_types(&mut functions, &inferred);
+        let (classes, interfaces, functions, globals) =
+            lowering::lower(&module, flat_base, &clean, &externs, &flat.namespaces, &inferred)?;
         let mut functions = monomorphize(functions)?;
         inject_global_init(&mut functions, &globals);
         let mut compiler = Compiler::new().map_err(|error| error.to_string())?;
@@ -1748,22 +1831,22 @@ mod safety_tests {
         let source = r#"
             extern "C" {
               function nexa_abi_point_add(a: Point, b: Point): Point;
-              function nexa_abi_point_scale(a: Point, s: number): Point;
+              function nexa_abi_point_scale(a: Point, s: i64): Point;
             }
 
             class Point {
-              x: number;
-              y: number;
-              constructor(x: number, y: number) {
+              x: i64;
+              y: i64;
+              constructor(x: i64, y: i64) {
                 this.x = x;
                 this.y = y;
               }
-              sum(): number {
+              sum(): i64 {
                 return this.x + this.y;
               }
             }
 
-            function main(): number {
+            function main(): i64 {
               let a: Point = new Point(1, 2);
               let b: Point = new Point(3, 4);
               let r: Point = unsafe { nexa_abi_point_add(a, b) };
@@ -1805,17 +1888,17 @@ mod safety_tests {
             }
 
             class Big3 {
-              a: number;
-              b: number;
-              c: number;
-              constructor(a: number, b: number, c: number) {
+              a: i64;
+              b: i64;
+              c: i64;
+              constructor(a: i64, b: i64, c: i64) {
                 this.a = a;
                 this.b = b;
                 this.c = c;
               }
             }
 
-            function main(): number {
+            function main(): i64 {
               let r: Big3 = unsafe { nexa_abi_big_sum(new Big3(1, 2, 3)) };
               std.log(r.a);
               std.log(r.b);
@@ -1844,19 +1927,19 @@ mod safety_tests {
         // promoted to the stack (MEMORY class), then the trailing scalar too.
         let source = r#"
             extern "C" {
-              function nexa_abi_gpr_exhaustion(a: number, b: number, c: number, d: number, e: number, f: number, p: Point, s: number): Point;
+              function nexa_abi_gpr_exhaustion(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, p: Point, s: i64): Point;
             }
 
             class Point {
-              x: number;
-              y: number;
-              constructor(x: number, y: number) {
+              x: i64;
+              y: i64;
+              constructor(x: i64, y: i64) {
                 this.x = x;
                 this.y = y;
               }
             }
 
-            function main(): number {
+            function main(): i64 {
               let r: Point = unsafe { nexa_abi_gpr_exhaustion(1, 2, 3, 4, 5, 6, new Point(7, 8), 9) };
               std.log(r.x);
               std.log(r.y);
@@ -1885,24 +1968,24 @@ mod safety_tests {
         // scalar all spill to the stack. Every offset is exercised by values.
         let source = r#"
             extern "C" {
-              function nexa_abi_sret_shifts(a: number, b: number, c: number, d: number, e: number, f: number, p: Pair, t: number): Quad;
+              function nexa_abi_sret_shifts(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, p: Pair, t: i64): Quad;
             }
 
             class Pair {
-              x: number;
-              y: number;
-              constructor(x: number, y: number) {
+              x: i64;
+              y: i64;
+              constructor(x: i64, y: i64) {
                 this.x = x;
                 this.y = y;
               }
             }
 
             class Quad {
-              a: number;
-              b: number;
-              c: number;
-              d: number;
-              constructor(a: number, b: number, c: number, d: number) {
+              a: i64;
+              b: i64;
+              c: i64;
+              d: i64;
+              constructor(a: i64, b: i64, c: i64, d: i64) {
                 this.a = a;
                 this.b = b;
                 this.c = c;
@@ -1910,7 +1993,7 @@ mod safety_tests {
               }
             }
 
-            function main(): number {
+            function main(): i64 {
               let r: Quad = unsafe { nexa_abi_sret_shifts(1, 2, 3, 4, 5, 6, new Pair(7, 8), 9) };
               std.log(r.a);
               std.log(r.b);
@@ -1942,24 +2025,24 @@ mod safety_tests {
         // glued onto the stack after the Quad.
         let source = r#"
             extern "C" {
-              function nexa_abi_quad_sum(p: Pair, q: Quad, t: number): Quad;
+              function nexa_abi_quad_sum(p: Pair, q: Quad, t: i64): Quad;
             }
 
             class Pair {
-              x: number;
-              y: number;
-              constructor(x: number, y: number) {
+              x: i64;
+              y: i64;
+              constructor(x: i64, y: i64) {
                 this.x = x;
                 this.y = y;
               }
             }
 
             class Quad {
-              a: number;
-              b: number;
-              c: number;
-              d: number;
-              constructor(a: number, b: number, c: number, d: number) {
+              a: i64;
+              b: i64;
+              c: i64;
+              d: i64;
+              constructor(a: i64, b: i64, c: i64, d: i64) {
                 this.a = a;
                 this.b = b;
                 this.c = c;
@@ -1967,7 +2050,7 @@ mod safety_tests {
               }
             }
 
-            function main(): number {
+            function main(): i64 {
               let r: Quad = unsafe { nexa_abi_quad_sum(new Pair(1, 2), new Quad(10, 20, 30, 40), 5) };
               std.log(r.a);
               std.log(r.b);
@@ -2002,11 +2085,11 @@ mod safety_tests {
             }
 
             class Quad {
-              a: number;
-              b: number;
-              c: number;
-              d: number;
-              constructor(a: number, b: number, c: number, d: number) {
+              a: i64;
+              b: i64;
+              c: i64;
+              d: i64;
+              constructor(a: i64, b: i64, c: i64, d: i64) {
                 this.a = a;
                 this.b = b;
                 this.c = c;
@@ -2014,7 +2097,7 @@ mod safety_tests {
               }
             }
 
-            function main(): number {
+            function main(): i64 {
               let r: Quad = unsafe { nexa_abi_two_quads(new Quad(1, 2, 3, 4), new Quad(10, 20, 30, 40)) };
               std.log(r.a);
               std.log(r.b);
@@ -2283,10 +2366,10 @@ mod safety_tests {
             import * as net from "std/net";
             import * as mem from "std/mem";
             extern "C" {
-              function nexa_test_port(fd: number): number;
-              function nexa_test_start_client(port: number): number;
-              function nexa_test_join_client(): number;
-              function nexa_test_set_int(ptr: Pointer, value: number): void;
+              function nexa_test_port(fd: i64): i64;
+              function nexa_test_start_client(port: i64): i64;
+              function nexa_test_join_client(): i64;
+              function nexa_test_set_int(ptr: Pointer, value: i64): void;
             }
 
             function main(): number {
@@ -2410,9 +2493,51 @@ mod safety_tests {
         "#);
         let out = build_and_run(&entry).expect("negative-number logging must compile and run");
         assert_eq!(out, concat!(
-            "-1\n-3\n-999999\n-9223372036854775808\n9223372036854775807\n",
+            "-1\n-3\n-999999\n-9.22337203685478e+18\n9.22337203685478e+18\n",
             "-12\n-777\n-31\n-44\n-91\n-91\n-5\nstring after negative\n"
         ));
+    }
+
+    #[test]
+    fn number_is_f64_and_integer_types_keep_full_width() {
+        let dir = scratch_dir("number_f64_integer_widths");
+        let entry = write_module(&dir, "main.ts", r#"
+            class Measurement {
+              value: number;
+              constructor(value: number) { this.value = value; }
+            }
+
+            function half(value: number): number { return value / 2; }
+
+            function main(): number {
+              let whole: number = 7;
+              let fraction: number = 0.5;
+              std.log(whole + fraction);
+              std.log(-2.75);
+              std.log(-9223372036854775808);
+              std.log(half(3));
+              let values: number[] = new Array<number>(1);
+              values[0] = 1.25;
+              std.log(values[0]);
+              let measurement: Measurement = new Measurement(-4.5);
+              std.log(measurement.value);
+
+              let signedMax: i64 = 9223372036854775807;
+              let signedMin: i64 = -9223372036854775808;
+              let unsignedMax: u64 = 18446744073709551615;
+              let smallUnsigned: u64 = 9;
+              let unsignedAsNumber: number = smallUnsigned;
+              let largeUnsignedAsNumber: number = unsignedMax;
+              std.log(signedMax);
+              std.log(signedMin);
+              std.log(unsignedMax);
+              std.log(unsignedAsNumber);
+              std.log(largeUnsignedAsNumber);
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run(&entry).expect("f64 number and exact integer cases should compile"),
+            "7.5\n-2.75\n-9.22337203685478e+18\n1.5\n1.25\n-4.5\n9223372036854775807\n-9223372036854775808\n18446744073709551615\n9\n1.84467440737096e+19\n");
     }
 
     #[test]
@@ -2572,6 +2697,118 @@ mod safety_tests {
             }
         "#);
         assert_eq!(build_and_run(&exec2).expect("exec2 should replace the process with echo"), "nexa-exec2-ok\n");
+    }
+
+    #[test]
+    fn std_process_args_and_env_return_owned_strings() {
+        let dir = scratch_dir("std_process_args_env");
+        let entry = write_module(&dir, "main.ts", r#"
+            import * as proc from "std/process";
+            function main(): number {
+              let args: string[] = proc.args();
+              std.log(args.length);
+              std.log(args[0]);
+              std.log(args[1]);
+              std.log(proc.env("NEXA_PROCESS_TEST_KEY", "missing"));
+              std.log(proc.env("NEXA_PROCESS_TEST_UNSET", "fallback"));
+              return 0;
+            }
+        "#);
+        let output = build_and_run_with_args(
+            &entry,
+            &["alpha", "beta"],
+            &[("NEXA_PROCESS_TEST_KEY", "present")],
+        ).expect("process args/env should compile and run");
+        assert_eq!(output, "2\nalpha\nbeta\npresent\nfallback\n");
+    }
+
+    #[test]
+    fn std_process_run_captures_binary_streams_and_exit_code() {
+        let dir = scratch_dir("std_process_run");
+        let entry = write_module(&dir, "main.ts", r#"
+            import * as process from "std/process";
+            function main(): number {
+              let result: ProcessResult = process.run("/bin/sh", ["-c", "printf child-out; printf child-err >&2; exit 7"]);
+              std.log(result.exitCode);
+              std.log(result.stdout.length);
+              std.log(result.stderr.length);
+              std.log(std.fromCString(result.stdout.data, result.stdout.length));
+              std.log(std.fromCString(result.stderr.data, result.stderr.length));
+              process.freeResult(result);
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run(&entry).expect("process.run should compile and execute"), "7\n9\n9\nchild-out\nchild-err\n");
+    }
+
+    #[test]
+    fn std_process_spawn_wait_and_environment() {
+        let dir = scratch_dir("std_process_spawn");
+        let entry = write_module(&dir, "main.ts", r#"
+            import * as process from "std/process";
+            function main(): number {
+              std.log(process.env("NEXA_PROCESS_CHILD_ENV", "fallback"));
+              std.log(process.env("NEXA_PROCESS_TEST_MISSING", "fallback"));
+              let result = process.run("/bin/sh", ["-c", "printf %s \"$1\"; printf %s \"$NEXA_PROCESS_CHILD_ENV\" >&2; exit 23", "sh", "hello world"]);
+              std.log(result.exitCode);
+              std.log(std.fromCString(result.stdout.data, result.stdout.length));
+              std.log(std.fromCString(result.stderr.data, result.stderr.length));
+              process.freeResult(result);
+              let child = process.spawn("/bin/sh", ["-c", "exit 41"]);
+              std.log(child.wait());
+              std.log(child.wait());
+              let empty: string[] = new Array<string>(0);
+              let missing = process.spawn("/nexa-no-such-executable-82475", empty);
+              std.log(missing.wait());
+              let failed = process.run("/nexa-no-such-executable-82475", empty);
+              std.log(failed.exitCode);
+              std.log(std.fromCString(failed.stderr.data, failed.stderr.length));
+              process.freeResult(failed);
+              return 0;
+            }
+        "#);
+        let output = build_and_run_with_environment(
+            &entry, &[], &[("NEXA_PROCESS_CHILD_ENV", "inherited value")],
+            &["NEXA_PROCESS_TEST_MISSING"],
+        ).expect("spawn, wait and environment should work");
+        assert_eq!(output, "inherited value\nfallback\n23\nhello world\ninherited value\n41\n41\n127\n127\nnexa: exec failed\n\n");
+    }
+
+    #[test]
+    fn std_process_run_drains_both_large_streams() {
+        let dir = scratch_dir("std_process_large");
+        let entry = write_module(&dir, "main.ts", r#"
+            import * as process from "std/process";
+            function main(): number {
+              let result = process.run("/bin/sh", ["-c", "(head -c 131072 /dev/zero) & (head -c 131072 /dev/zero >&2) & wait"]);
+              std.log(result.exitCode);
+              std.log(result.stdout.length);
+              std.log(result.stderr.length);
+              process.freeResult(result);
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run(&entry).expect("large output should be drained"), "0\n131072\n131072\n");
+    }
+
+    #[test]
+    fn std_process_free_result_unmaps_output_buffers() {
+        let dir = scratch_dir("std_process_unmap");
+        let entry = write_module(&dir, "main.ts", r#"
+            import * as process from "std/process";
+            import * as mem from "std/mem";
+            function main(): number {
+              let result = process.run("/bin/sh", ["-c", "printf output"]);
+              let base: Pointer = std.ptrAdd(result.stdout.data, -16);
+              let residency: Pointer = mem.alloc(1);
+              process.freeResult(result);
+              // Linux mincore returns -ENOMEM for an unmapped page.
+              std.log(std.syscall(27, std.ptrToNum(base), 1, std.ptrToNum(residency), 0, 0, 0));
+              mem.dealloc(residency);
+              return 0;
+            }
+        "#);
+        assert_eq!(build_and_run(&entry).expect("process buffers should be unmapped"), "-12\n");
     }
 
     #[test]
@@ -2772,7 +3009,7 @@ mod safety_tests {
     fn extern_malloc_free_acceptance_compiles_and_runs() {
         let source = r#"
             extern "C" {
-              function malloc(size: number): Pointer;
+              function malloc(size: i64): Pointer;
               function free(ptr: Pointer): void;
             }
 
@@ -2789,7 +3026,7 @@ mod safety_tests {
         assert!(classes.is_empty());
         let (externs, _) = extract_extern_blocks(source).expect("extract extern signatures");
         assert_eq!(externs.len(), 2);
-        assert_eq!(externs["malloc"].params, vec![Ty::Number]);
+        assert_eq!(externs["malloc"].params, vec![Ty::I64]);
         assert_eq!(externs["malloc"].ret, Ty::Pointer);
         assert_eq!(externs["free"].ret, Ty::Void);
 
@@ -2815,7 +3052,7 @@ mod safety_tests {
     fn extern_call_outside_unsafe_is_compile_time_error() {
         let source = r#"
             extern "C" {
-              function malloc(size: number): Pointer;
+              function malloc(size: i64): Pointer;
             }
 
             function main(): number {
@@ -3129,9 +3366,9 @@ mod safety_tests {
             }
 
             extern "C" {
-              function malloc(size: number): Pointer;
+              function malloc(size: i64): Pointer;
               function free(ptr: Pointer): void;
-              function puts(s: Pointer): number;
+              function puts(s: Pointer): i64;
             }
 
             function main(): number {
@@ -3155,12 +3392,12 @@ mod safety_tests {
 
         let (externs, _) = extract_extern_blocks(source).expect("extract extern signatures");
         assert_eq!(externs.len(), 3);
-        assert_eq!(externs["malloc"].params, vec![Ty::Number]);
+        assert_eq!(externs["malloc"].params, vec![Ty::I64]);
         assert_eq!(externs["malloc"].ret, Ty::Pointer);
         assert_eq!(externs["free"].params, vec![Ty::Pointer]);
         assert_eq!(externs["free"].ret, Ty::Void);
         assert_eq!(externs["puts"].params, vec![Ty::Pointer]);
-        assert_eq!(externs["puts"].ret, Ty::Number);
+        assert_eq!(externs["puts"].ret, Ty::I64);
 
         let mut c = Compiler::new().expect("compiler init");
         c.declare_externs(&externs).expect("declare extern imports");
@@ -3224,7 +3461,7 @@ mod safety_tests {
         // truncated. Writes all 5 bytes of "a\0b\0c" and checks them exactly.
         let source = r#"
             extern "C" {
-              function write(fd: number, buf: Pointer, n: number): number;
+              function write(fd: i64, buf: Pointer, n: i64): i64;
             }
             function main(): number {
               let blob: string = "a\x00b\x00c";
@@ -3426,14 +3663,23 @@ mod safety_tests {
         p
     }
     fn build_and_run(entry: &std::path::Path) -> Result<String, String> {
+        build_and_run_with_args(entry, &[], &[])
+    }
+    fn build_and_run_with_args(entry: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
+        build_and_run_with_environment(entry, args, envs, &[])
+    }
+    fn build_and_run_with_environment(entry: &std::path::Path, args: &[&str], envs: &[(&str, &str)], removed: &[&str]) -> Result<String, String> {
         let flat = crate::modules::resolve_and_flatten(entry)?;
         let (externs, clean) = extract_extern_blocks(&flat.code)?;
         let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean)?)?;
         let filename = entry.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let module = parse_swc_module(&swc_src, &filename)?;
+        let (module, flat_base) = parse_swc_module_with_base(&swc_src, &filename)?;
+        checker::set_diagnostic_sources(flat.diagnostic_sources.iter().map(|(filename, source, offset)| {
+            (filename.clone(), source.clone(), flat_base.saturating_add(*offset as u32))
+        }).collect());
         let inferred_returns = check_module_with_externs(&module, &externs, &flat.namespaces)?;
-        let (classes, interfaces, mut functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
-        apply_inferred_return_types(&mut functions, &inferred_returns);
+        let (classes, interfaces, functions, globals) =
+            lowering::lower(&module, flat_base, &clean, &externs, &flat.namespaces, &inferred_returns)?;
         let mut functions = monomorphize(functions)?;
         inject_global_init(&mut functions, &globals);
         let mut c = Compiler::new().map_err(|e| e.to_string())?;
@@ -3447,7 +3693,10 @@ mod safety_tests {
         let out = unique.with_extension("bin");
         let status = Command::new("gcc").args([objpath.to_str().unwrap(), runtime_lib(), "-o", out.to_str().unwrap()]).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("gcc link failed".into()); }
-        let output = Command::new(&out).output().map_err(|e| e.to_string())?;
+        let mut command = Command::new(&out);
+        command.args(args).envs(envs.iter().copied());
+        for key in removed { command.env_remove(key); }
+        let output = command.output().map_err(|e| e.to_string())?;
         if !output.status.success() { return Err(format!("program failed: {}", String::from_utf8_lossy(&output.stderr))); }
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
@@ -3461,8 +3710,8 @@ mod safety_tests {
             (filename.clone(), source.clone(), flat_base.saturating_add(*offset as u32))
         }).collect());
         let inferred_returns = check_module_with_externs(&module, &externs, &flat.namespaces)?;
-        let (classes, interfaces, mut functions, globals) = parse_nexa_with_externs_and_ns(&clean, &externs, &flat.namespaces)?;
-        apply_inferred_return_types(&mut functions, &inferred_returns);
+        let (classes, interfaces, functions, globals) =
+            lowering::lower(&module, flat_base, &clean, &externs, &flat.namespaces, &inferred_returns)?;
         let mut functions = monomorphize(functions)?;
         inject_global_init(&mut functions, &globals);
         let mut c = Compiler::new().map_err(|e| e.to_string())?;
@@ -3741,10 +3990,10 @@ mod safety_tests {
         let source = r#"
             extern "C" {
               function nexa_abi_f64_square(x: f64): f64;
-              function nexa_abi_f32_wacky(a: f32, b: number): f32;
+              function nexa_abi_f32_wacky(a: f32, b: i64): f32;
             }
 
-            function main(): number {
+            function main(): i64 {
               let q: f64 = unsafe { nexa_abi_f64_square(1.5) };
               std.log(q);                     // 2.25
               std.log(unsafe { nexa_abi_f64_square(3.0) });  // 9
@@ -3805,7 +4054,7 @@ mod safety_tests {
     }
 
     #[test]
-    fn modulo_on_floats_is_rejected() {
+    fn modulo_on_explicit_floats_is_rejected() {
         let source = r#"
             function main(): number {
               let a: f64 = 5.0;
@@ -4021,6 +4270,7 @@ mod safety_tests {
     }
 }
 
+#[cfg(test)]
 fn compile_with_externs(source: &str, externs: &HashMap<String, ExternSig>) -> Result<(), String> {
     let (classes, interfaces, functions, _globals) = parse_nexa_with_externs(source, externs)?;
     let mut c = Compiler::new().map_err(|e| e.to_string())?;

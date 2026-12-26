@@ -3,7 +3,6 @@
 //
 // Stage interfaces:
 //   - Checker:   stdlib::StdOp::of(name) + stdlib::check_call(...)
-//   - IR:        stdlib::is_log(...) + stdlib::StdOp::of(name).ir_type()
 //   - Codegen:   stdlib::StdOp::of(name) + stdlib::emit_std_call(...)
 
 use std::collections::HashMap;
@@ -32,6 +31,11 @@ pub enum StdOp {
     ToInt,
     ProcExec1,
     ProcExec2,
+    ProcArgs,
+    ProcEnv,
+    ProcRun,
+    ProcSpawn,
+    ProcWaitChild,
     ProcPipe,
     ProcPipeRead,
     ProcPipeWrite,
@@ -65,6 +69,11 @@ impl StdOp {
             "std.toInt" => Some(StdOp::ToInt),
             "std.process.exec1" => Some(StdOp::ProcExec1),
             "std.process.exec2" => Some(StdOp::ProcExec2),
+            "std.process.args" => Some(StdOp::ProcArgs),
+            "std.process.env" => Some(StdOp::ProcEnv),
+            "std.process.run" => Some(StdOp::ProcRun),
+            "std.process.spawn" => Some(StdOp::ProcSpawn),
+            "std.process.waitChild" => Some(StdOp::ProcWaitChild),
             "std.process.pipe" => Some(StdOp::ProcPipe),
             "std.process.pipeReadFd" => Some(StdOp::ProcPipeRead),
             "std.process.pipeWriteFd" => Some(StdOp::ProcPipeWrite),
@@ -96,8 +105,12 @@ impl StdOp {
             StdOp::CharAt => IrType::String,
             StdOp::ToF32 => IrType::F32,
             StdOp::ToF64 => IrType::F64,
-            StdOp::ToInt => IrType::Number,
+            StdOp::ToInt => IrType::I64,
             StdOp::ProcPipe => IrType::Pointer,
+            StdOp::ProcArgs => IrType::StringArray,
+            StdOp::ProcEnv => IrType::String,
+            StdOp::ProcRun => IrType::Class("ProcessResult"),
+            StdOp::ProcSpawn | StdOp::ProcWaitChild => IrType::I64,
             StdOp::ProcExec1
             | StdOp::ProcExec2
             | StdOp::ProcPipeRead
@@ -111,7 +124,7 @@ impl StdOp {
             | StdOp::Store32
             | StdOp::Load64
             | StdOp::Store64
-            | StdOp::PtrToNum => IrType::Number,
+            | StdOp::PtrToNum => IrType::I64,
             StdOp::PtrAdd | StdOp::NumToPtr => IrType::Pointer,
         }
     }
@@ -120,10 +133,6 @@ impl StdOp {
 // console.log is normalized to std.log at parse time, but the IR lowering's
 // log-instruction detection also accepts the legacy alias, matching the
 // original behaviour.
-pub fn is_log(name: &str) -> bool {
-    name == "console.log" || name == "std.log"
-}
-
 // Whether the op validates the types of its argument expressions. Log, In,
 // ParseNumber and ToCString type-check their arguments; FuncPtr instead
 // resolves a literal function name (and does not type-check the argument),
@@ -146,7 +155,7 @@ pub fn check_call(
                 return Err("std.log accepts one argument".into());
             }
             let t = arg_types[0];
-            if !matches!(t, Ty::Number | Ty::Boolean | Ty::String | Ty::F32 | Ty::F64) {
+            if !matches!(t, Ty::Number | Ty::I64 | Ty::U64 | Ty::Boolean | Ty::String | Ty::F32 | Ty::F64) {
                 return Err(format!("std.log does not accept {t:?} values in the raw ABI"));
             }
             Ok(Ty::Void)
@@ -186,7 +195,7 @@ pub fn check_call(
             if p != Ty::Pointer && p != Ty::Any {
                 return Err(format!("std.fromCString expects a Pointer, got {p:?}"));
             }
-            if n != Ty::Number && n != Ty::Any {
+            if !matches!(n, Ty::Number | Ty::I64 | Ty::U64 | Ty::Any) {
                 return Err(format!("std.fromCString expects a number length, got {n:?}"));
             }
             Ok(Ty::String)
@@ -227,7 +236,7 @@ pub fn check_call(
             if t != Ty::String && t != Ty::Any {
                 return Err(format!("std.charAt expects a string, got {t:?}"));
             }
-            if i != Ty::Number && i != Ty::Any {
+            if !matches!(i, Ty::Number | Ty::I64 | Ty::U64 | Ty::Any) {
                 return Err(format!("std.charAt expects a number index, got {i:?}"));
             }
             Ok(Ty::String)
@@ -250,7 +259,7 @@ pub fn check_call(
             if !matches!(t, Ty::Number | Ty::F32 | Ty::F64 | Ty::Any) {
                 return Err(format!("std.toInt expects a number, f32, or f64 argument, got {t:?}"));
             }
-            Ok(Ty::Number)
+            Ok(Ty::I64)
         }
         StdOp::ProcPipe => {
             if n_args != 0 {
@@ -265,7 +274,7 @@ pub fn check_call(
             if arg_types[0] != Ty::String && arg_types[0] != Ty::Any {
                 return Err(format!("std.process.exec1 expects a string path, got {:?}", arg_types[0]));
             }
-            Ok(Ty::Number)
+            Ok(Ty::I64)
         }
         StdOp::ProcExec2 => {
             if n_args != 2 {
@@ -276,7 +285,35 @@ pub fn check_call(
                     return Err(format!("std.process.exec2 expects string arguments, got {t:?}"));
                 }
             }
-            Ok(Ty::Number)
+            Ok(Ty::I64)
+        }
+        StdOp::ProcArgs => {
+            if n_args != 0 { return Err("std.process.args accepts no arguments".into()); }
+            Ok(Ty::StringArray)
+        }
+        StdOp::ProcEnv => {
+            if n_args != 2 { return Err("std.process.env accepts a name and fallback string".into()); }
+            for ty in arg_types {
+                if !matches!(ty, Ty::String | Ty::Any) { return Err(format!("std.process.env expects string arguments, got {ty:?}")); }
+            }
+            Ok(Ty::String)
+        }
+        StdOp::ProcRun => {
+            if n_args != 2 { return Err("std.process.run accepts a program string and string[] arguments".into()); }
+            if !matches!(arg_types[0], Ty::String | Ty::Any) { return Err(format!("std.process.run expects a string program, got {:?}", arg_types[0])); }
+            if !matches!(arg_types[1], Ty::StringArray | Ty::Any) { return Err(format!("std.process.run expects string[] arguments, got {:?}", arg_types[1])); }
+            Ok(Ty::Class(crate::leak_str("ProcessResult")))
+        }
+        StdOp::ProcSpawn => {
+            if n_args != 2 { return Err("std.process.spawn accepts a program string and string[] arguments".into()); }
+            if !matches!(arg_types[0], Ty::String | Ty::Any) || !matches!(arg_types[1], Ty::StringArray | Ty::Any) {
+                return Err("std.process.spawn expects a string and string[]".into());
+            }
+            Ok(Ty::I64)
+        }
+        StdOp::ProcWaitChild => {
+            if n_args != 1 || !matches!(arg_types[0], Ty::I64 | Ty::Any) { return Err("std.process.waitChild expects an i64 pid".into()); }
+            Ok(Ty::I64)
         }
         StdOp::ProcPipeRead | StdOp::ProcPipeWrite => {
             if n_args != 1 {
@@ -285,18 +322,18 @@ pub fn check_call(
             if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
                 return Err(format!("std.process.pipe*Fd expects a Pointer, got {:?}", arg_types[0]));
             }
-            Ok(Ty::Number)
+            Ok(Ty::I64)
         }
         StdOp::Syscall => {
             if n_args != 7 {
                 return Err("std.syscall accepts seven arguments (number, a1..a6)".into());
             }
             for (index, t) in arg_types.iter().enumerate() {
-                if !matches!(t, Ty::Number | Ty::Pointer | Ty::Boolean | Ty::Any) {
+                if !matches!(t, Ty::Number | Ty::I64 | Ty::U64 | Ty::F32 | Ty::F64 | Ty::Pointer | Ty::Boolean | Ty::Any) {
                     return Err(format!("std.syscall argument {} must be an integer/Pointer, got {t:?}", index + 1));
                 }
             }
-            Ok(Ty::Number)
+            Ok(Ty::I64)
         }
         StdOp::Load8 | StdOp::Load16 | StdOp::Load32 | StdOp::Load64 => {
             if n_args != 1 {
@@ -305,7 +342,7 @@ pub fn check_call(
             if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
                 return Err(format!("std.loadN expects a Pointer, got {:?}", arg_types[0]));
             }
-            Ok(Ty::Number)
+            Ok(Ty::I64)
         }
         StdOp::Store8 | StdOp::Store16 | StdOp::Store32 | StdOp::Store64 => {
             if n_args != 2 {
@@ -314,10 +351,10 @@ pub fn check_call(
             if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
                 return Err(format!("std.storeN expects a Pointer, got {:?}", arg_types[0]));
             }
-            if !matches!(arg_types[1], Ty::Number | Ty::Boolean | Ty::Any) {
+            if !matches!(arg_types[1], Ty::Number | Ty::I64 | Ty::U64 | Ty::Boolean | Ty::Any) {
                 return Err(format!("std.storeN expects an integer value, got {:?}", arg_types[1]));
             }
-            Ok(Ty::Number)
+            Ok(Ty::I64)
         }
         StdOp::PtrAdd => {
             if n_args != 2 {
@@ -326,7 +363,7 @@ pub fn check_call(
             if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
                 return Err(format!("std.ptrAdd expects a Pointer, got {:?}", arg_types[0]));
             }
-            if !matches!(arg_types[1], Ty::Number | Ty::Any) {
+            if !matches!(arg_types[1], Ty::Number | Ty::I64 | Ty::U64 | Ty::Any) {
                 return Err(format!("std.ptrAdd expects a number offset, got {:?}", arg_types[1]));
             }
             Ok(Ty::Pointer)
@@ -338,13 +375,13 @@ pub fn check_call(
             if arg_types[0] != Ty::Pointer && arg_types[0] != Ty::Any {
                 return Err(format!("std.ptrToNum expects a Pointer, got {:?}", arg_types[0]));
             }
-            Ok(Ty::Number)
+            Ok(Ty::I64)
         }
         StdOp::NumToPtr => {
             if n_args != 1 {
                 return Err("std.numToPtr accepts one number argument".into());
             }
-            if !matches!(arg_types[0], Ty::Number | Ty::Any) {
+            if !matches!(arg_types[0], Ty::Number | Ty::I64 | Ty::U64 | Ty::Any) {
                 return Err(format!("std.numToPtr expects a number, got {:?}", arg_types[0]));
             }
             Ok(Ty::Pointer)
@@ -356,6 +393,7 @@ pub fn check_call(
 pub enum StdFunc {
     PrintCStr,
     PrintI64,
+    PrintU64,
     PrintBool,
     PrintF64,
     PrintF32,
@@ -366,6 +404,11 @@ pub enum StdFunc {
     CharAt,
     ProcExec1,
     ProcExec2,
+    ProcArgs,
+    ProcEnv,
+    ProcRun,
+    ProcSpawn,
+    ProcWaitChild,
     ProcPipe,
     ProcPipeRead,
     ProcPipeWrite,
@@ -406,8 +449,10 @@ pub fn emit_std_call(
             let fid = match ctx.expr_ir_kind(&args[0]) {
                 IrType::String => ctx.runtime_func(StdFunc::PrintCStr),
                 IrType::Boolean => ctx.runtime_func(StdFunc::PrintBool),
-                IrType::F64 => ctx.runtime_func(StdFunc::PrintF64),
+                IrType::Number | IrType::F64 => ctx.runtime_func(StdFunc::PrintF64),
                 IrType::F32 => ctx.runtime_func(StdFunc::PrintF32),
+                IrType::I64 => ctx.runtime_func(StdFunc::PrintI64),
+                IrType::U64 => ctx.runtime_func(StdFunc::PrintU64),
                 _ => ctx.runtime_func(StdFunc::PrintI64),
             };
             let callee = ctx.declare_func_in_func(fid, b.func);
@@ -426,7 +471,8 @@ pub fn emit_std_call(
             let x = ctx.emit_arg(b, &args[0], vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ParseNumber), b.func);
             let call = b.ins().call(callee, &[x]);
-            Ok(b.func.dfg.inst_results(call)[0])
+            let raw = b.func.dfg.inst_results(call)[0];
+            Ok(b.ins().bitcast(types::F64, MemFlags::new(), raw))
         }
         StdOp::ToInt => {
             if args.len() != 1 {
@@ -434,7 +480,9 @@ pub fn emit_std_call(
             }
             let x = ctx.emit_arg(b, &args[0], vars)?;
             Ok(match ctx.expr_ir_kind(&args[0]) {
-                IrType::F32 | IrType::F64 => b.ins().fcvt_to_sint(types::I64, x),
+                IrType::Number | IrType::F64 => b.ins().fcvt_to_sint(types::I64, x),
+                IrType::F32 => b.ins().fcvt_to_sint(types::I64, x),
+                IrType::U64 => x,
                 _ => x,
             })
         }
@@ -444,8 +492,9 @@ pub fn emit_std_call(
             }
             let x = ctx.emit_arg(b, &args[0], vars)?;
             Ok(match ctx.expr_ir_kind(&args[0]) {
-                IrType::F64 => b.ins().fdemote(types::F32, x),
+                IrType::Number | IrType::F64 => b.ins().fdemote(types::F32, x),
                 IrType::F32 => x,
+                IrType::U64 => b.ins().fcvt_from_uint(types::F32, x),
                 _ => b.ins().fcvt_from_sint(types::F32, x),
             })
         }
@@ -456,7 +505,8 @@ pub fn emit_std_call(
             let x = ctx.emit_arg(b, &args[0], vars)?;
             Ok(match ctx.expr_ir_kind(&args[0]) {
                 IrType::F32 => b.ins().fpromote(types::F64, x),
-                IrType::F64 => x,
+                IrType::Number | IrType::F64 => x,
+                IrType::U64 => b.ins().fcvt_from_uint(types::F64, x),
                 _ => b.ins().fcvt_from_sint(types::F64, x),
             })
         }
@@ -474,6 +524,7 @@ pub fn emit_std_call(
             }
             let ptr = ctx.emit_arg(b, &args[0], vars)?;
             let len = ctx.emit_arg(b, &args[1], vars)?;
+            let len = match ctx.expr_ir_kind(&args[1]) { IrType::Number | IrType::F32 | IrType::F64 => b.ins().fcvt_to_sint(types::I64, len), _ => len };
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::FromCString), b.func);
             let call = b.ins().call(callee, &[ptr, len]);
             let out = b.func.dfg.inst_results(call)[0];
@@ -501,7 +552,8 @@ pub fn emit_std_call(
             let x = ctx.emit_arg(b, &args[0], vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::StrLen), b.func);
             let call = b.ins().call(callee, &[x]);
-            Ok(b.func.dfg.inst_results(call)[0])
+            let raw = b.func.dfg.inst_results(call)[0];
+            Ok(b.ins().fcvt_from_sint(types::F64, raw))
         }
         StdOp::CharAt => {
             if args.len() != 2 {
@@ -509,6 +561,7 @@ pub fn emit_std_call(
             }
             let s = ctx.emit_arg(b, &args[0], vars)?;
             let i = ctx.emit_arg(b, &args[1], vars)?;
+            let i = match ctx.expr_ir_kind(&args[1]) { IrType::Number | IrType::F32 | IrType::F64 => b.ins().fcvt_to_sint(types::I64, i), _ => i };
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::CharAt), b.func);
             let call = b.ins().call(callee, &[s, i]);
             Ok(b.func.dfg.inst_results(call)[0])
@@ -537,6 +590,41 @@ pub fn emit_std_call(
             let call = b.ins().call(callee, &[p, a]);
             Ok(b.func.dfg.inst_results(call)[0])
         }
+        StdOp::ProcArgs => {
+            if !args.is_empty() { return Err("std.process.args accepts no expressions".into()); }
+            let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcArgs), b.func);
+            let call = b.ins().call(callee, &[]);
+            Ok(b.func.dfg.inst_results(call)[0])
+        }
+        StdOp::ProcEnv => {
+            if args.len() != 2 { return Err("std.process.env accepts two expressions".into()); }
+            let name = ctx.emit_arg(b, &args[0], vars)?;
+            let fallback = ctx.emit_arg(b, &args[1], vars)?;
+            let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcEnv), b.func);
+            let call = b.ins().call(callee, &[name, fallback]);
+            Ok(b.func.dfg.inst_results(call)[0])
+        }
+        StdOp::ProcRun => {
+            if args.len() != 2 { return Err("std.process.run accepts two expressions".into()); }
+            let program = ctx.emit_arg(b, &args[0], vars)?;
+            let arguments = ctx.emit_arg(b, &args[1], vars)?;
+            let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcRun), b.func);
+            let call = b.ins().call(callee, &[program, arguments]);
+            Ok(b.func.dfg.inst_results(call)[0])
+        }
+        StdOp::ProcSpawn => {
+            let program = ctx.emit_arg(b, &args[0], vars)?;
+            let arguments = ctx.emit_arg(b, &args[1], vars)?;
+            let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcSpawn), b.func);
+            let call = b.ins().call(callee, &[program, arguments]);
+            Ok(b.func.dfg.inst_results(call)[0])
+        }
+        StdOp::ProcWaitChild => {
+            let pid = ctx.emit_arg(b, &args[0], vars)?;
+            let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcWaitChild), b.func);
+            let call = b.ins().call(callee, &[pid]);
+            Ok(b.func.dfg.inst_results(call)[0])
+        }
         StdOp::ProcPipe => {
             if !args.is_empty() {
                 return Err("std.process.pipe accepts no expressions".into());
@@ -549,7 +637,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.process.pipeReadFd accepts one expression".into());
             }
-            let xs = emit_arg_exprs(ctx, b, args, vars)?;
+            let xs = emit_syscall_args(ctx, b, args, vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcPipeRead), b.func);
             let call = b.ins().call(callee, &xs);
             Ok(b.func.dfg.inst_results(call)[0])
@@ -558,7 +646,7 @@ pub fn emit_std_call(
             if args.len() != 1 {
                 return Err("std.process.pipeWriteFd accepts one expression".into());
             }
-            let xs = emit_arg_exprs(ctx, b, args, vars)?;
+            let xs = emit_syscall_args(ctx, b, args, vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::ProcPipeWrite), b.func);
             let call = b.ins().call(callee, &xs);
             Ok(b.func.dfg.inst_results(call)[0])
@@ -567,7 +655,7 @@ pub fn emit_std_call(
             if args.len() != 7 {
                 return Err("std.syscall accepts seven expressions".into());
             }
-            let xs = emit_arg_exprs(ctx, b, args, vars)?;
+            let xs = emit_syscall_args(ctx, b, args, vars)?;
             let callee = ctx.declare_func_in_func(ctx.runtime_func(StdFunc::Syscall), b.func);
             let call = b.ins().call(callee, &xs);
             Ok(b.func.dfg.inst_results(call)[0])
@@ -600,6 +688,7 @@ pub fn emit_std_call(
             }
             let ptr = ctx.emit_arg(b, &args[0], vars)?;
             let value = ctx.emit_arg(b, &args[1], vars)?;
+            let value = match ctx.expr_ir_kind(&args[1]) { IrType::Number | IrType::F32 | IrType::F64 => b.ins().fcvt_to_sint(types::I64, value), _ => value };
             let flags = MemFlags::new();
             match op {
                 StdOp::Store8 => {
@@ -626,6 +715,7 @@ pub fn emit_std_call(
             }
             let ptr = ctx.emit_arg(b, &args[0], vars)?;
             let offset = ctx.emit_arg(b, &args[1], vars)?;
+            let offset = match ctx.expr_ir_kind(&args[1]) { IrType::Number | IrType::F32 | IrType::F64 => b.ins().fcvt_to_sint(types::I64, offset), _ => offset };
             Ok(b.ins().iadd(ptr, offset))
         }
         StdOp::PtrToNum | StdOp::NumToPtr => {
@@ -634,7 +724,12 @@ pub fn emit_std_call(
             }
             // Pointer conversions hand back a view of the argument's storage;
             // releasing the source here would dangle the result.
-            ctx.emit_expr(b, &args[0], vars)
+            let value = ctx.emit_expr(b, &args[0], vars)?;
+            if matches!(op, StdOp::NumToPtr) && matches!(ctx.expr_ir_kind(&args[0]), IrType::Number | IrType::F32 | IrType::F64) {
+                Ok(b.ins().fcvt_to_sint(types::I64, value))
+            } else {
+                Ok(value)
+            }
         }
         StdOp::FuncPtr => {
             if args.len() != 1 {
@@ -663,6 +758,30 @@ fn emit_arg_exprs(
     let mut xs = Vec::with_capacity(args.len());
     for a in args {
         xs.push(ctx.emit_arg(b, a, vars)?);
+    }
+    Ok(xs)
+}
+
+fn emit_syscall_args(
+    ctx: &mut impl StdEmitter,
+    b: &mut FunctionBuilder,
+    args: &[Expr],
+    vars: &HashMap<String, Variable>,
+) -> Result<Vec<Value>, String> {
+    let mut xs = Vec::with_capacity(args.len());
+    for arg in args {
+        let integer = match arg {
+            Expr::Num(value) => b.ins().iconst(types::I64, *value),
+            Expr::UNum(value) => b.ins().iconst(types::I64, *value as i64),
+            _ => {
+                let value = ctx.emit_arg(b, arg, vars)?;
+                match ctx.expr_ir_kind(arg) {
+                    IrType::Number | IrType::F32 | IrType::F64 => b.ins().fcvt_to_sint(types::I64, value),
+                    _ => value,
+                }
+            }
+        };
+        xs.push(integer);
     }
     Ok(xs)
 }

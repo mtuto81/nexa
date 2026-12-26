@@ -6,10 +6,10 @@
 
 import * as sys from "std/sys";
 
-const HEADER_BYTES: number = 16;
+const HEADER_BYTES: i64 = 16;
 
-export function alloc(size: number): Pointer {
-  let total: number = size + HEADER_BYTES;
+export function alloc(size: i64): Pointer {
+  let total: i64 = size + HEADER_BYTES;
   let base: Pointer = sys.sysMmap(total);
   if (std.ptrToNum(base) < 0) { return base; }
   std.store64(base, size);
@@ -19,6 +19,6 @@ export function alloc(size: number): Pointer {
 export function dealloc(ptr: Pointer): void {
   if (std.ptrToNum(ptr) == 0) { return; }
   let base: Pointer = std.ptrAdd(ptr, -HEADER_BYTES);
-  let size: number = std.load64(base);
+  let size: i64 = std.load64(base);
   sys.sysMunmap(base, size + HEADER_BYTES);
 }

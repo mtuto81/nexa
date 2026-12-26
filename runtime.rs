@@ -21,6 +21,7 @@ type CChar = i8;
 type CInt = i32;
 type CUint = u32;
 type CLong = i64;
+type CULong = u64;
 type CSize = usize;
 
 #[repr(C)]
@@ -42,8 +43,19 @@ extern "C" {
     fn memcmp(a: *const u8, b: *const u8, n: CSize) -> CInt;
     fn execvp(file: *const CChar, argv: *const *const CChar) -> CInt;
     fn pipe(fds: *mut CInt) -> CInt;
+    fn fork() -> CInt;
+    fn dup2(old_fd: CInt, new_fd: CInt) -> CInt;
+    fn close(fd: CInt) -> CInt;
+    fn read(fd: CInt, buffer: *mut u8, count: CSize) -> isize;
+    fn write(fd: CInt, buffer: *const u8, count: CSize) -> isize;
+    fn waitpid(pid: CInt, status: *mut CInt, options: CInt) -> CInt;
+    fn poll(fds: *mut PollFd, count: CULong, timeout: CInt) -> CInt;
+    fn __errno_location() -> *mut CInt;
     fn _exit(code: CInt) -> !;
 }
+
+#[repr(C)]
+struct PollFd { fd: CInt, events: i16, revents: i16 }
 
 // ---------------------------------------------------------------------------
 // Allocation-failure injection used by the test suite
@@ -101,6 +113,7 @@ pub const NEXA_RC_CELL: u64 = 2;
 pub const NEXA_RC_CELL_RC: u64 = 3;
 pub const NEXA_RC_STRING: u64 = 4;
 pub const NEXA_RC_ARRAY: u64 = 5;
+pub const NEXA_RC_STRING_ARRAY: u64 = 8;
 pub const NEXA_RC_CLASS: u64 = 6;
 pub const NEXA_RC_CLOSURE: u64 = 7;
 
@@ -268,6 +281,14 @@ pub extern "C" fn nexa_rc_dec(ptr: i64) {
         }
         NEXA_RC_ARRAY => {
             LIVE_ARRAY_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+        NEXA_RC_STRING_ARRAY => {
+            LIVE_ARRAY_COUNT.fetch_sub(1, Ordering::SeqCst);
+            let length = unsafe { *(ptr as *const i64) }.max(0) as usize;
+            for index in 0..length {
+                let child = unsafe { *((ptr as *const i64).add(index + 1)) };
+                nexa_rc_dec(child);
+            }
         }
         NEXA_RC_CLASS => {
             LIVE_CLASS_COUNT.fetch_sub(1, Ordering::SeqCst);
@@ -597,7 +618,7 @@ struct Closure {
     env_ptr: i64,
 }
 
-type ClosureCode = unsafe extern "C" fn(i64) -> i64;
+type ClosureCode = unsafe extern "C" fn(i64) -> f64;
 
 #[no_mangle]
 pub extern "C" fn nexa_closure_new(code_ptr: i64, env_ptr: i64) -> i64 {
@@ -619,7 +640,7 @@ pub extern "C" fn nexa_closure_call(closure_ptr: i64) -> i64 {
     unsafe {
         let closure = &*(closure_ptr as *const Closure);
         let code: ClosureCode = std::mem::transmute(closure.code_ptr as usize);
-        code(closure.env_ptr)
+        code(closure.env_ptr).to_bits() as i64
     }
 }
 
@@ -655,14 +676,36 @@ pub extern "C" fn nexa_array_new(length: i64) -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn nexa_string_array_new(length: i64) -> i64 {
+    let size = (length.max(0) as usize + 1) * std::mem::size_of::<i64>();
+    let buf = rc_alloc(size, NEXA_RC_STRING_ARRAY, 0) as *mut i64;
+    if buf.is_null() { return 0; }
+    LIVE_ARRAY_COUNT.fetch_add(1, Ordering::SeqCst);
+    unsafe { *buf = length.max(0); }
+    buf as i64
+}
+
+#[no_mangle]
 pub extern "C" fn nexa_array_get(array: i64, index: i64) -> i64 {
     unsafe { *((array as *const i64).add(1 + index as usize)) }
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_set(array: i64, index: i64, value: i64) -> i64 {
-    unsafe { *((array as *mut i64).add(1 + index as usize)) = value };
+    let slot = unsafe { (array as *mut i64).add(1 + index as usize) };
+    let is_string_array = unsafe { (*rc_header(array)).kind == NEXA_RC_STRING_ARRAY };
+    if is_string_array {
+        nexa_rc_inc(value);
+        let old = unsafe { *slot };
+        unsafe { *slot = value; }
+        nexa_rc_dec(old);
+    } else { unsafe { *slot = value; } }
     value
+}
+
+#[no_mangle]
+pub extern "C" fn nexa_string_array_get(array: i64, index: i64) -> i64 {
+    unsafe { *((array as *const i64).add(1 + index as usize)) }
 }
 
 #[no_mangle]
@@ -696,6 +739,12 @@ pub extern "C" fn nexa_print_bool(x: i64) -> i64 {
 pub extern "C" fn nexa_print_i64(x: i64) -> i64 {
     unsafe { printf(b"%lld\n\0".as_ptr() as *const CChar, x as CLong) };
     x
+}
+
+#[no_mangle]
+pub extern "C" fn nexa_print_u64(x: u64) -> i64 {
+    unsafe { printf(b"%llu\n\0".as_ptr() as *const CChar, x as CULong) };
+    0
 }
 
 #[no_mangle]
@@ -739,7 +788,7 @@ pub extern "C" fn nexa_std_parse_number(tagged: i64) -> i64 {
     let text = unsafe { std::slice::from_raw_parts(str_data(tagged), str_len(tagged)) };
     let text = String::from_utf8_lossy(text);
     match text.trim().parse::<f64>() {
-        Ok(value) => value as i64,
+        Ok(value) => value.to_bits() as i64,
         Err(_) => {
             eprintln!(
                 "nexa runtime error: std.parseNumber failed to parse \"{text}\" as a number"
@@ -748,6 +797,11 @@ pub extern "C" fn nexa_std_parse_number(tagged: i64) -> i64 {
             unsafe { _exit(1) }
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn nexa_number_remainder(left: f64, right: f64) -> f64 {
+    left % right
 }
 
 // ---------------------------------------------------------------------------
@@ -771,6 +825,213 @@ pub extern "C" fn nexa_process_exec2(path: i64, arg1: i64) -> i64 {
     let a = arg1 as *const CChar;
     let argv = [p, a, std::ptr::null()];
     unsafe { execvp(p, argv.as_ptr()) as i64 }
+}
+
+/// Return the caller's command-line arguments as an owned Nexa string array,
+/// excluding argv[0] (the executable path).
+#[no_mangle]
+pub extern "C" fn nexa_process_args() -> i64 {
+    let args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let array = nexa_string_array_new(args.len() as i64);
+    if array == 0 { return 0; }
+    for (index, arg) in args.iter().enumerate() {
+        let value = unsafe { alloc_string(arg.as_bytes()) };
+        if value == 0 {
+            nexa_rc_dec(array);
+            return 0;
+        }
+        nexa_array_set(array, index as i64, value | STRING_TAG);
+        nexa_rc_dec(value | STRING_TAG);
+    }
+    array
+}
+
+/// Look up an environment variable, copying either the found value or the
+/// supplied fallback into an owned Nexa string.
+#[no_mangle]
+pub extern "C" fn nexa_process_env(name: i64, fallback: i64) -> i64 {
+    let name_bytes = unsafe { std::slice::from_raw_parts(str_data(name), str_len(name)) };
+    let name = String::from_utf8_lossy(name_bytes);
+    let value = std::env::var_os(name.as_ref())
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            let bytes = unsafe { std::slice::from_raw_parts(str_data(fallback), str_len(fallback)) };
+            String::from_utf8_lossy(bytes).into_owned()
+        });
+    unsafe {
+        let string = alloc_string(value.as_bytes());
+        if string == 0 { 0 } else { string | STRING_TAG }
+    }
+}
+
+fn process_buffer(data: &[u8]) -> i64 {
+    let buffer = nexa_class_new(16, 0);
+    if buffer == 0 { out_of_memory("process output buffer"); }
+    let data_ptr = if data.is_empty() {
+        0
+    } else {
+        // Match std/mem's mmap allocation header so freeBuffer can safely
+        // release this storage through mem.dealloc (not libc free).
+        let base = nexa_syscall6(9, 0, (data.len() + 16) as i64, 3, 0x22, -1, 0);
+        if base < 0 { out_of_memory("process output bytes"); }
+        unsafe {
+            *(base as *mut i64) = data.len() as i64;
+            let ptr = (base as *mut u8).add(16);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            ptr as i64
+        }
+    };
+    unsafe {
+        *(buffer as *mut i64) = data_ptr;
+        *((buffer as *mut i64).add(1)) = data.len() as i64;
+    }
+    buffer
+}
+
+fn process_result(exit_code: i64, stdout_bytes: &[u8], stderr_bytes: &[u8]) -> i64 {
+    // std.process.ProcessResult is laid out as { i64 exitCode, Buffer* stdout,
+    // Buffer* stderr }; the two Buffer fields are reference-counted class slots.
+    let result = nexa_class_new(24, 0b110);
+    if result == 0 { out_of_memory("process result"); }
+    let stdout_buffer = process_buffer(stdout_bytes);
+    let stderr_buffer = process_buffer(stderr_bytes);
+    unsafe {
+        *(result as *mut i64) = exit_code;
+        *((result as *mut i64).add(1)) = stdout_buffer;
+        *((result as *mut i64).add(2)) = stderr_buffer;
+    }
+    result
+}
+
+fn process_command(program: i64, args: i64) -> Result<(std::ffi::CString, Vec<std::ffi::CString>), &'static [u8]> {
+    let path_bytes = unsafe { std::slice::from_raw_parts(str_data(program), str_len(program)) };
+    let path = std::ffi::CString::new(path_bytes).map_err(|_| &b"nexa: program path contains NUL\n"[..])?;
+    let header = rc_header(args);
+    if header.is_null() || unsafe { (*header).kind } != NEXA_RC_STRING_ARRAY {
+        return Err(b"nexa: process expects string[] arguments\n");
+    }
+    let count = unsafe { *(args as *const i64) }.max(0) as usize;
+    let mut argv = Vec::with_capacity(count + 1);
+    argv.push(path.clone());
+    for index in 0..count {
+        let value = unsafe { *((args as *const i64).add(index + 1)) };
+        let bytes = unsafe { std::slice::from_raw_parts(str_data(value), str_len(value)) };
+        argv.push(std::ffi::CString::new(bytes).map_err(|_| &b"nexa: process argument contains NUL\n"[..])?);
+    }
+    Ok((path, argv))
+}
+
+fn wait_for_process(pid: CInt) -> i64 {
+    if pid <= 0 { return 126; }
+    let mut status = 0;
+    loop {
+        let waited = unsafe { waitpid(pid, &mut status, 0) };
+        if waited >= 0 { break; }
+        if unsafe { *__errno_location() } != 4 { return 126; }
+    }
+    if status & 0x7f == 0 { ((status >> 8) & 0xff) as i64 }
+    else if status & 0x7f != 0x7f { 128 + (status & 0x7f) as i64 }
+    else { 126 }
+}
+
+/// Launch with inherited stdin/stdout/stderr. A failed exec exits 127 in the
+/// child; failure to prepare or fork returns -1 to the caller.
+#[no_mangle]
+pub extern "C" fn nexa_process_spawn(program: i64, args: i64) -> i64 {
+    let (path, owned_args) = match process_command(program, args) { Ok(command) => command, Err(_) => return -1 };
+    let mut argv: Vec<*const CChar> = owned_args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        unsafe {
+            execvp(path.as_ptr(), argv.as_ptr());
+            let message = b"nexa: exec failed\n";
+            write(2, message.as_ptr(), message.len());
+            _exit(127);
+        }
+    }
+    pid as i64
+}
+
+#[no_mangle]
+pub extern "C" fn nexa_process_wait_child(pid: i64) -> i64 {
+    if pid <= 0 || pid > CInt::MAX as i64 { return 126; }
+    wait_for_process(pid as CInt)
+}
+
+/// Run a program with inherited environment and capture both output streams.
+/// The returned object/buffers use the same fixed class layouts as std/process.
+#[no_mangle]
+pub extern "C" fn nexa_process_run(program: i64, args: i64) -> i64 {
+    let (path, owned_args) = match process_command(program, args) {
+        Ok(command) => command,
+        Err(message) => return process_result(126, &[], message),
+    };
+    let mut argv: Vec<*const CChar> = owned_args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
+
+    let mut out_pipe = [-1; 2];
+    let mut err_pipe = [-1; 2];
+    if unsafe { pipe(out_pipe.as_mut_ptr()) } != 0 {
+        return process_result(126, &[], b"nexa: cannot create stdout pipe\n");
+    }
+    if unsafe { pipe(err_pipe.as_mut_ptr()) } != 0 {
+        unsafe { close(out_pipe[0]); close(out_pipe[1]); }
+        return process_result(126, &[], b"nexa: cannot create stderr pipe\n");
+    }
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        unsafe { close(out_pipe[0]); close(out_pipe[1]); close(err_pipe[0]); close(err_pipe[1]); }
+        return process_result(126, &[], b"nexa: cannot fork child process\n");
+    }
+    if pid == 0 {
+        unsafe {
+            close(out_pipe[0]);
+            close(err_pipe[0]);
+            if dup2(out_pipe[1], 1) < 0 || dup2(err_pipe[1], 2) < 0 { _exit(126); }
+            close(out_pipe[1]);
+            close(err_pipe[1]);
+            execvp(path.as_ptr(), argv.as_ptr());
+            let message = b"nexa: exec failed\n";
+            write(2, message.as_ptr(), message.len());
+            _exit(127);
+        }
+    }
+    unsafe { close(out_pipe[1]); close(err_pipe[1]); }
+
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let mut fds = [
+        PollFd { fd: out_pipe[0], events: 0x001, revents: 0 },
+        PollFd { fd: err_pipe[0], events: 0x001, revents: 0 },
+    ];
+    let mut open = [true, true];
+    let mut chunk = [0u8; 8192];
+    while open[0] || open[1] {
+        for index in 0..2 { fds[index].revents = 0; }
+        let ready = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            if unsafe { *__errno_location() } == 4 { continue; }
+            break;
+        }
+        for index in 0..2 {
+            if !open[index] || fds[index].revents == 0 { continue; }
+            let got = unsafe { read(fds[index].fd, chunk.as_mut_ptr(), chunk.len()) };
+            if got > 0 {
+                if index == 0 { stdout_bytes.extend_from_slice(&chunk[..got as usize]); }
+                else { stderr_bytes.extend_from_slice(&chunk[..got as usize]); }
+            } else if got == 0 || unsafe { *__errno_location() } != 4 {
+                unsafe { close(fds[index].fd); }
+                fds[index].fd = -1; // poll ignores negative descriptors
+                open[index] = false;
+            }
+        }
+    }
+    for index in 0..2 { if open[index] { unsafe { close(fds[index].fd); } } }
+    let exit_code = wait_for_process(pid);
+    process_result(exit_code, &stdout_bytes, &stderr_bytes)
 }
 
 #[no_mangle]

@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Compile a Nexa source file once and time its native executable."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def find_compiler(explicit):
+    if explicit:
+        return shutil.which(explicit)
+    installed = shutil.which("nexa")
+    if installed:
+        return installed
+    root = Path(__file__).resolve().parent.parent
+    for profile in ("release", "debug"):
+        candidate = root / "target" / profile / "nexa"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="Nexa .ts source file")
+    parser.add_argument("-n", "--runs", type=int, default=5, help="timed runs (default: 5)")
+    parser.add_argument("--compiler", default=os.environ.get("NEXA"), help="compiler path or command (default: NEXA or nexa)")
+    parser.add_argument("-o", "--output", type=Path, help="report path (default: benchmark_<source stem>.txt)")
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    source = args.source.resolve()
+    if not source.is_file():
+        parser.error(f"source file not found: {source}")
+    compiler = find_compiler(args.compiler)
+    if not compiler:
+        parser.error("Nexa compiler not found; set NEXA or pass --compiler")
+    report = (args.output or Path(f"benchmark_{source.stem}.txt")).resolve()
+    if report in (source, Path(compiler).resolve()):
+        parser.error("report must not overwrite the source or compiler")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="nexa-bench-") as temp:
+            executable = Path(temp) / "program"
+            build = subprocess.run(
+                [compiler, str(source), "-o", str(executable)],
+                stdout=subprocess.DEVNULL, check=False,
+            )
+            if build.returncode != 0:
+                print(f"Compilation failed (exit {build.returncode}); no report written.", file=sys.stderr)
+                return 1
+
+            timings = []
+            codes = []
+            for _ in range(args.runs):
+                start = time.perf_counter_ns()
+                result = subprocess.run([str(executable)], stdout=subprocess.DEVNULL, check=False)
+                timings.append(time.perf_counter_ns() - start)
+                codes.append(result.returncode)
+
+            milliseconds = [value / 1_000_000 for value in timings]
+            lines = [
+                f"Source: {source}",
+                f"Runs: {args.runs}",
+                "Timing: wall-clock process launch to exit; compilation excluded",
+                "Program stdout discarded; stderr inherited",
+                "",
+            ]
+            lines.extend(f"Run {i}: {ms:.6f} ms (exit {code})"
+                         for i, (ms, code) in enumerate(zip(milliseconds, codes), 1))
+            lines.extend([
+                "",
+                f"Min: {min(milliseconds):.6f} ms",
+                f"Median: {statistics.median(milliseconds):.6f} ms",
+                f"Mean: {statistics.mean(milliseconds):.6f} ms",
+                f"Max: {max(milliseconds):.6f} ms",
+                "",
+            ])
+            report.write_text("\n".join(lines), encoding="utf-8")
+    except OSError as error:
+        print(f"Benchmark failed: {error}", file=sys.stderr)
+        return 1
+    print(f"Report written to {report}")
+    return 0 if all(code == 0 for code in codes) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

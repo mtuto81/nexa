@@ -12,16 +12,18 @@ use crate::{leak_str, ExternSig};
 #[derive(Clone, Copy, Debug)] enum GTy { Concrete(Ty), Param }
 #[derive(Clone, Debug)] struct GenSig { tparam: String, bound: Option<Ty>, params: Vec<GTy>, ret: GTy }
 #[derive(Clone, Debug)] pub(crate) struct ClassDef { pub(crate) name: String, pub(crate) fields: Vec<(String, ir::IrType)>, pub(crate) constructor_name: String, pub(crate) method_names: Vec<String> }
-fn ts_type(ty: &TsType) -> Result<Option<Ty>, String> {
+pub(crate) fn ts_type(ty: &TsType) -> Result<Option<Ty>, String> {
     match ty {
         TsType::TsKeywordType(k) => Ok(Some(match k.kind { TsKeywordTypeKind::TsNumberKeyword => Ty::Number, TsKeywordTypeKind::TsBooleanKeyword => Ty::Boolean, TsKeywordTypeKind::TsStringKeyword => Ty::String, TsKeywordTypeKind::TsVoidKeyword => Ty::Void, TsKeywordTypeKind::TsAnyKeyword => return Err("Nexa does not compile any through the raw typed ABI; use a concrete type".into()), _ => return Err("Nexa supports only number, boolean, string, void, and number[] type annotations".into()) })),
-        TsType::TsArrayType(a) => match &*a.elem_type { TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsNumberKeyword => Ok(Some(Ty::NumberArray)), TsType::TsTypeRef(r) => match (&r.type_name, r.type_params.as_deref()) { (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "f32" => Ok(Some(Ty::Float32Array)), (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "f64" => Ok(Some(Ty::Float64Array)), _ => Err("Nexa array element types are number, f32, or f64".into()) }, _ => Err("Nexa array element types are number, f32, or f64".into()) },
+        TsType::TsArrayType(a) => match &*a.elem_type { TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsNumberKeyword => Ok(Some(Ty::NumberArray)), TsType::TsKeywordType(k) if k.kind == TsKeywordTypeKind::TsStringKeyword => Ok(Some(Ty::StringArray)), TsType::TsTypeRef(r) => match (&r.type_name, r.type_params.as_deref()) { (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "f32" => Ok(Some(Ty::Float32Array)), (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "f64" => Ok(Some(Ty::Float64Array)), _ => Err("Nexa array element types are number, string, f32, or f64".into()) }, _ => Err("Nexa array element types are number, string, f32, or f64".into()) },
         TsType::TsUnionOrIntersectionType(_) => Err("Nexa union/intersection type checking is not implemented yet".into()),
         TsType::TsParenthesizedType(p) => ts_type(&p.type_ann),
         TsType::TsTypeRef(r) => match (&r.type_name, r.type_params.as_deref()) {
             (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "Pointer" => Ok(Some(Ty::Pointer)),
             (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "f32" => Ok(Some(Ty::F32)),
             (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "f64" => Ok(Some(Ty::F64)),
+            (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "i64" => Ok(Some(Ty::I64)),
+            (swc_ecma_ast::TsEntityName::Ident(i), None) if &*i.sym == "u64" => Ok(Some(Ty::U64)),
             // Any other bare identifier is a fixed-layout class/struct type: a
             // class declared in the same program whose fields define the C
             // layout. This is what lets `class Point { ... }` flow through type
@@ -175,7 +177,7 @@ fn resolve_type_arg(t: &TsType) -> Result<Ty, String> {
 
 fn compatible(expected: Ty, actual: Ty) -> bool { expected == actual }
 fn is_float(ty: Ty) -> bool { matches!(ty, Ty::F32 | Ty::F64) }
-fn numeric(ty: Ty) -> bool { ty == Ty::Number || is_float(ty) }
+fn numeric(ty: Ty) -> bool { ty == Ty::Number || is_float(ty) || matches!(ty, Ty::I64 | Ty::U64) }
 // Any value flows into a float destination with an explicit float annotation
 // (let, assignment, argument, return, global init): int->float widens
 // implicitly, and f32/f64 convert freely in both directions at the annotated
@@ -193,7 +195,8 @@ fn numeric(ty: Ty) -> bool { ty == Ty::Number || is_float(ty) }
 // callers surface them verbatim.
 fn assignable(expected: Ty, actual: Ty, classes: &HashMap<String, ClassDef>) -> Result<bool, String> {
     if expected == actual { return Ok(true); }
-    if is_float(expected) && matches!(actual, Ty::Number | Ty::F32 | Ty::F64) { return Ok(true); }
+    if (expected == Ty::Number || is_float(expected)) && (actual == Ty::Number || is_float(actual) || matches!(actual, Ty::I64 | Ty::U64)) { return Ok(true); }
+    if matches!(expected, Ty::I64 | Ty::U64) && matches!(actual, Ty::I64 | Ty::U64 | Ty::Number | Ty::F32 | Ty::F64) { return Ok(true); }
     if let (Ty::Interface(iname), Ty::Class(cname)) = (expected, actual) {
         let shapes = ACTIVE_INTERFACES.with(|c| c.borrow().get(iname).cloned()).unwrap_or_default();
         let cls = classes.get(cname).ok_or_else(|| format!("unknown class {cname}"))?;
@@ -270,10 +273,10 @@ fn check_object_literal(obj: &ObjectLit, expected: Ty, env: &mut HashMap<String,
     }
     Ok(Ty::Interface(iname))
 }
-fn float_result(a: Ty, b: Ty) -> Ty { if matches!(a, Ty::F32 | Ty::F64) || matches!(b, Ty::F32 | Ty::F64) { Ty::F64 } else if a == Ty::F32 && b == Ty::F32 { Ty::F32 } else { Ty::Number } }
+fn float_result(a: Ty, b: Ty) -> Ty { if a == Ty::Number || b == Ty::Number { Ty::Number } else if a == Ty::F64 || b == Ty::F64 { Ty::F64 } else if a == Ty::F32 && b == Ty::F32 { Ty::F32 } else if a == Ty::U64 && b == Ty::U64 { Ty::U64 } else if a == Ty::I64 && b == Ty::I64 { Ty::I64 } else { Ty::Number } }
 fn required_type(ann: Option<&swc_ecma_ast::TsTypeAnn>, what: &str) -> Result<Ty, String> { type_annotation(ann)?.ok_or_else(|| format!("Nexa requires a concrete type for {what}; implicit any cannot enter native code")) }
 
-static GLOBAL_ENV: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Ty>>> = std::sync::LazyLock::new(Default::default);
+thread_local! { static GLOBAL_ENV: std::cell::RefCell<HashMap<String, Ty>> = std::cell::RefCell::new(HashMap::new()); }
 
 fn walk_idents(e: &SExpr, out: &mut Vec<String>) {
     match e {
@@ -298,17 +301,78 @@ fn check_expr(e: &SExpr, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String
 }
 
 fn check_expr_inner(e: &SExpr, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String, FnSig>, classes: &mut HashMap<String, ClassDef>, generics: &HashMap<String, GenSig>, insts: &mut Vec<(String, Ty)>) -> Result<Ty, String> {
+    if let SExpr::Call(call) = e {
+        if let Callee::Expr(callee) = &call.callee {
+            if let SExpr::Member(method) = &**callee {
+                let is_process_intrinsic = matches!(&*method.obj, SExpr::Member(namespace)
+                    if matches!(&*namespace.obj, SExpr::Ident(root) if root.sym == "std")
+                    && matches!(&namespace.prop, MemberProp::Ident(module) if module.sym == "process"));
+                if is_process_intrinsic {
+                    if let MemberProp::Ident(member) = &method.prop {
+                        let name = format!("std.process.{}", member.sym);
+                        if let Some(op) = stdlib::StdOp::of(&name) {
+                            if matches!(op, stdlib::StdOp::ProcArgs | stdlib::StdOp::ProcEnv | stdlib::StdOp::ProcRun | stdlib::StdOp::ProcSpawn | stdlib::StdOp::ProcWaitChild) {
+                                let types = call.args.iter().map(|arg| check_expr(&arg.expr, env, fns, classes, generics, insts)).collect::<Result<Vec<_>, _>>()?;
+                                return stdlib::check_call(op, types.len(), &types, None, env, fns);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let SExpr::Array(array) = e {
+        if !array.elems.is_empty() && array.elems.iter().all(Option::is_some) {
+            let mut element_ty = None;
+            for element in array.elems.iter().flatten() {
+                if element.spread.is_some() { return Err("spread (...) is not supported in array literals".into()); }
+                let ty = check_expr(&element.expr, env, fns, classes, generics, insts)?;
+                if !matches!(ty, Ty::String | Ty::Number) { return Err("array literal elements must all be strings or all be numbers".into()); }
+                if element_ty.is_some_and(|previous| previous != ty) { return Err("array literal elements must all have the same type".into()); }
+                element_ty = Some(ty);
+            }
+            return Ok(if element_ty == Some(Ty::String) { Ty::StringArray } else { Ty::NumberArray });
+        }
+    }
+    if let SExpr::Member(member) = e {
+        let is_string_array = match &*member.obj { SExpr::Ident(name) => env.get(name.sym.as_ref()) == Some(&Ty::StringArray), _ => false };
+        if is_string_array {
+            return match &member.prop {
+                MemberProp::Ident(name) if &*name.sym == "length" => Ok(Ty::Number),
+                MemberProp::Computed(index) => {
+                    let index_ty = check_expr(&index.expr, env, fns, classes, generics, insts)?;
+                    if !compatible(Ty::Number, index_ty) { return Err("array index must be a number".into()); }
+                    Ok(Ty::String)
+                }
+                _ => Err("arrays have only a `length` property or numeric indexing".into()),
+            };
+        }
+    }
+    if let SExpr::Assign(assign) = e {
+        if let swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(member)) = &assign.left {
+            let is_string_array = match &*member.obj { SExpr::Ident(name) => env.get(name.sym.as_ref()) == Some(&Ty::StringArray), _ => false };
+            if is_string_array {
+                if assign.op != AssignOp::Assign { return Err("compound array assignment is not implemented".into()); }
+                let MemberProp::Computed(index) = &member.prop else { return Err("string arrays require numeric indexing".into()); };
+                let index_ty = check_expr(&index.expr, env, fns, classes, generics, insts)?;
+                if !compatible(Ty::Number, index_ty) { return Err("array index must be a number".into()); }
+                let value_ty = check_expr(&assign.right, env, fns, classes, generics, insts)?;
+                if !assignable(Ty::String, value_ty, classes)? { return Err("string[] elements must be strings".into()); }
+                return Ok(Ty::String);
+            }
+        }
+    }
     match e {
-        SExpr::Lit(Lit::Num(n)) => Ok(if (n.raw.as_deref().map_or(false, |r| r.contains('.') || r.contains('e') || r.contains('E'))) || n.value.fract() != 0.0 { Ty::F64 } else { Ty::Number }), SExpr::Lit(Lit::Bool(_)) => Ok(Ty::Boolean), SExpr::Lit(Lit::Str(_)) => Ok(Ty::String),
+        SExpr::Lit(Lit::Num(_)) => Ok(Ty::Number), SExpr::Lit(Lit::Bool(_)) => Ok(Ty::Boolean), SExpr::Lit(Lit::Str(_)) => Ok(Ty::String),
         SExpr::Lit(_) => Err("Nexa supports only number, boolean, and string literals".into()),
-        SExpr::Ident(i) => env.get(i.sym.as_ref()).copied().or_else(|| GLOBAL_ENV.lock().ok().and_then(|c| c.get(i.sym.as_ref()).copied())).ok_or_else(|| format!("unknown variable {}", i.sym)),
+        SExpr::Ident(i) => env.get(i.sym.as_ref()).copied().or_else(|| GLOBAL_ENV.with(|c| c.borrow().get(i.sym.as_ref()).copied())).ok_or_else(|| format!("unknown variable {}", i.sym)),
         SExpr::This(_) => env.get("this").copied().ok_or_else(|| "this used outside of class context".into()),
         SExpr::Paren(p) => check_expr(&p.expr, env, fns, classes, generics, insts), SExpr::TsAs(a) => check_expr(&a.expr, env, fns, classes, generics, insts), SExpr::TsNonNull(n) => check_expr(&n.expr, env, fns, classes, generics, insts),
         SExpr::Unary(u) => { let t = check_expr(&u.arg, env, fns, classes, generics, insts)?; match u.op { swc_ecma_ast::UnaryOp::Bang => { if t != Ty::Boolean && t != Ty::Any { return Err("! expects boolean".into()); } Ok(Ty::Boolean) }, swc_ecma_ast::UnaryOp::Minus | swc_ecma_ast::UnaryOp::Plus => { if !(numeric(t) || t == Ty::Any) { return Err("numeric unary operator expects number, f32, or f64".into()); } Ok(t) }, _ => Err("unsupported unary operator in Nexa".into()) } }
         SExpr::Bin(b) => { let l = check_expr(&b.left, env, fns, classes, generics, insts)?; let r = check_expr(&b.right, env, fns, classes, generics, insts)?; match b.op { BinaryOp::Add => { if l == Ty::String && r == Ty::String { Ok(Ty::String) } else if numeric(l) && numeric(r) { Ok(float_result(l, r)) } else { Err("+ expects two numbers, two strings, or two floats".into()) } }, BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => { if !numeric(l) || !numeric(r) { return Err("arithmetic operators expect number, f32, or f64 operands".into()); } Ok(float_result(l, r)) }, BinaryOp::Mod => { if !numeric(l) || !numeric(r) { return Err("modulo expects number operands".into()); } if is_float(l) || is_float(r) { return Err("modulo (%) is not supported on float operands".into()); } Ok(Ty::Number) }, BinaryOp::LogicalAnd | BinaryOp::LogicalOr => { if !compatible(Ty::Boolean, l) || !compatible(Ty::Boolean, r) { return Err("logical operators expect booleans".into()); } Ok(Ty::Boolean) }, BinaryOp::EqEq | BinaryOp::NotEq | BinaryOp::EqEqEq | BinaryOp::NotEqEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => { if l != Ty::Any && r != Ty::Any && l != r && !(numeric(l) && numeric(r)) { return Err("comparison operands must have compatible types".into()); } Ok(Ty::Boolean) }, _ => Err("unsupported binary operator in Nexa".into()) } }
         SExpr::Array(a) => { if a.elems.is_empty() { return Err("unsized array literal `[]` is a compile error in this version; use `new Array<number>(n)` to allocate an explicit size".into()); } for el in &a.elems { let Some(e) = el else { return Err("array literals may not contain holes or spread elements".into()); }; if e.spread.is_some() { return Err("spread (...) is not supported in array literals".into()); } let t = check_expr(&e.expr, env, fns, classes, generics, insts)?; if !compatible(Ty::Number, t) { return Err("number[] literal elements must all be numbers".into()); } } Ok(Ty::NumberArray) }
-        SExpr::Member(m) => { if let SExpr::Ident(ns_ident) = &*m.obj { if let Some(field) = ns_member_name(&*ns_ident.sym, &m.prop) { return GLOBAL_ENV.lock().ok().and_then(|c| c.get(&field).copied()).ok_or_else(|| format!("namespace `{}` has no exported global `{field}`", ns_ident.sym)); } } let object = check_expr(&m.obj, env, fns, classes, generics, insts)?; match &m.prop { MemberProp::Computed(c) => { let elem = match object { Ty::Float32Array => Ty::F32, Ty::Float64Array => Ty::F64, _ => Ty::Number }; if object != Ty::NumberArray && object != Ty::Float32Array && object != Ty::Float64Array && object != Ty::Any { return Err("indexed access requires a number[], f32[], or f64[] array".into()); } let idx = check_expr(&c.expr, env, fns, classes, generics, insts)?; if !(compatible(Ty::Number, idx) || idx == Ty::Any) { return Err("array index must be a number".into()); } Ok(elem) },         MemberProp::Ident(field_ident) => { let field_name = field_ident.sym.to_string(); if matches!(object, Ty::NumberArray | Ty::Float32Array | Ty::Float64Array) { if field_name == "length" { return Ok(Ty::Number); } return Err(format!("arrays have only a `length` property, not `{field_name}`")); } if let Ty::Class(cls_name) = object { let cls = classes.get(cls_name).ok_or_else(|| format!("unknown class {cls_name}"))?; for (name, ty) in &cls.fields { if name == &field_name { return Ok(ir_to_ty(*ty)); } } return Err(format!("unknown field {field_name} on class {cls_name}")); } if let Ty::Interface(iname) = object { let fields = ACTIVE_INTERFACES.with(|c| c.borrow().get(iname).cloned()).unwrap_or_default(); for (name, ty) in &fields { if name == &field_name { return Ok(*ty); } } return Err(format!("unknown field {field_name} on interface {iname}")); } if object == Ty::Any { return Ok(Ty::Any); } Err("field access on non-class type".into()) }, _ => Err("unsupported member property".into()) } }
-        SExpr::Assign(a) => { let new = check_expr(&a.right, env, fns, classes, generics, insts)?; match &a.left { swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Ident(i)) => { let name = i.id.sym.to_string(); let old = env.get(&name).copied().or_else(|| GLOBAL_ENV.lock().ok().and_then(|c| c.get(&name).copied())).ok_or_else(|| format!("unknown variable {name}"))?; if a.op != AssignOp::Assign && old != Ty::Number { return Err("compound assignment requires number".into()); } if !assignable(old, new, classes)? { return Err(format!("cannot assign {new:?} to {old:?}")); } Ok(old) }, swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(m)) => { if a.op != AssignOp::Assign { return Err("compound array assignment is not implemented".into()); } let object = check_expr(&m.obj, env, fns, classes, generics, insts)?; match object { Ty::NumberArray | Ty::Float32Array | Ty::Float64Array | Ty::Any => { let elem = match object { Ty::Float32Array => Ty::F32, Ty::Float64Array => Ty::F64, _ => Ty::Number }; if let MemberProp::Computed(c) = &m.prop { if !compatible(Ty::Number, check_expr(&c.expr, env, fns, classes, generics, insts)?) { return Err("array index must be a number".into()); } } if !assignable(elem, new, classes)? { return Err(format!("cannot assign {new:?} to an array of {elem:?}")); } Ok(new) }, Ty::Class(cls_name) => { let cls = classes.get(cls_name).ok_or_else(|| format!("unknown class {cls_name}"))?; if let MemberProp::Ident(field_ident) = &m.prop { let field_name = field_ident.sym.to_string(); for (name, ty) in &cls.fields { if name == &field_name { if !assignable(ir_to_ty(*ty), new, classes)? { return Err(format!("cannot assign {new:?} to field {field_name} of type {:?}", ir_to_ty(*ty))); } return Ok(new); } } return Err(format!("unknown field {field_name} on class {cls_name}")); } Err("field assignment requires an identifier".into()) }, Ty::Interface(iname) => { let fields = ACTIVE_INTERFACES.with(|c| c.borrow().get(iname).cloned()).unwrap_or_default(); if let MemberProp::Ident(field_ident) = &m.prop { let field_name = field_ident.sym.to_string(); for (name, ty) in &fields { if name == &field_name { if !assignable(*ty, new, classes)? { return Err(format!("cannot assign {new:?} to field {field_name} of type {ty:?}")); } return Ok(new); } } return Err(format!("unknown field {field_name} on interface {iname}")); } Err("field assignment requires an identifier".into()) }, _ => Err("indexed assignment requires an array (number[], f32[], or f64[])".into()) } }, _ => Err("Nexa assignments require a local identifier or array element".into()) } }
+        SExpr::Member(m) => { if let SExpr::Ident(ns_ident) = &*m.obj { if let Some(field) = ns_member_name(&*ns_ident.sym, &m.prop) { return GLOBAL_ENV.with(|c| c.borrow().get(&field).copied()).ok_or_else(|| format!("namespace `{}` has no exported global `{field}`", ns_ident.sym)); } } let object = check_expr(&m.obj, env, fns, classes, generics, insts)?; match &m.prop { MemberProp::Computed(c) => { let elem = match object { Ty::Float32Array => Ty::F32, Ty::Float64Array => Ty::F64, _ => Ty::Number }; if object != Ty::NumberArray && object != Ty::Float32Array && object != Ty::Float64Array && object != Ty::Any { return Err("indexed access requires a number[], f32[], or f64[] array".into()); } let idx = check_expr(&c.expr, env, fns, classes, generics, insts)?; if !(compatible(Ty::Number, idx) || idx == Ty::Any) { return Err("array index must be a number".into()); } Ok(elem) },         MemberProp::Ident(field_ident) => { let field_name = field_ident.sym.to_string(); if matches!(object, Ty::NumberArray | Ty::Float32Array | Ty::Float64Array) { if field_name == "length" { return Ok(Ty::Number); } return Err(format!("arrays have only a `length` property, not `{field_name}`")); } if let Ty::Class(cls_name) = object { let cls = classes.get(cls_name).ok_or_else(|| format!("unknown class {cls_name}"))?; for (name, ty) in &cls.fields { if name == &field_name { return Ok(ir_to_ty(*ty)); } } return Err(format!("unknown field {field_name} on class {cls_name}")); } if let Ty::Interface(iname) = object { let fields = ACTIVE_INTERFACES.with(|c| c.borrow().get(iname).cloned()).unwrap_or_default(); for (name, ty) in &fields { if name == &field_name { return Ok(*ty); } } return Err(format!("unknown field {field_name} on interface {iname}")); } if object == Ty::Any { return Ok(Ty::Any); } Err("field access on non-class type".into()) }, _ => Err("unsupported member property".into()) } }
+        SExpr::Assign(a) => { let new = check_expr(&a.right, env, fns, classes, generics, insts)?; match &a.left { swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Ident(i)) => { let name = i.id.sym.to_string(); let old = env.get(&name).copied().or_else(|| GLOBAL_ENV.with(|c| c.borrow().get(&name).copied())).ok_or_else(|| format!("unknown variable {name}"))?; if a.op != AssignOp::Assign && old != Ty::Number { return Err("compound assignment requires number".into()); } if !assignable(old, new, classes)? { return Err(format!("cannot assign {new:?} to {old:?}")); } Ok(old) }, swc_ecma_ast::AssignTarget::Simple(swc_ecma_ast::SimpleAssignTarget::Member(m)) => { if a.op != AssignOp::Assign { return Err("compound array assignment is not implemented".into()); } let object = check_expr(&m.obj, env, fns, classes, generics, insts)?; match object { Ty::NumberArray | Ty::Float32Array | Ty::Float64Array | Ty::Any => { let elem = match object { Ty::Float32Array => Ty::F32, Ty::Float64Array => Ty::F64, _ => Ty::Number }; if let MemberProp::Computed(c) = &m.prop { if !compatible(Ty::Number, check_expr(&c.expr, env, fns, classes, generics, insts)?) { return Err("array index must be a number".into()); } } if !assignable(elem, new, classes)? { return Err(format!("cannot assign {new:?} to an array of {elem:?}")); } Ok(new) }, Ty::Class(cls_name) => { let cls = classes.get(cls_name).ok_or_else(|| format!("unknown class {cls_name}"))?; if let MemberProp::Ident(field_ident) = &m.prop { let field_name = field_ident.sym.to_string(); for (name, ty) in &cls.fields { if name == &field_name { if !assignable(ir_to_ty(*ty), new, classes)? { return Err(format!("cannot assign {new:?} to field {field_name} of type {:?}", ir_to_ty(*ty))); } return Ok(new); } } return Err(format!("unknown field {field_name} on class {cls_name}")); } Err("field assignment requires an identifier".into()) }, Ty::Interface(iname) => { let fields = ACTIVE_INTERFACES.with(|c| c.borrow().get(iname).cloned()).unwrap_or_default(); if let MemberProp::Ident(field_ident) = &m.prop { let field_name = field_ident.sym.to_string(); for (name, ty) in &fields { if name == &field_name { if !assignable(*ty, new, classes)? { return Err(format!("cannot assign {new:?} to field {field_name} of type {ty:?}")); } return Ok(new); } } return Err(format!("unknown field {field_name} on interface {iname}")); } Err("field assignment requires an identifier".into()) }, _ => Err("indexed assignment requires an array (number[], f32[], or f64[])".into()) } }, _ => Err("Nexa assignments require a local identifier or array element".into()) } }
         SExpr::Call(c) => { if let Callee::Expr(callee) = &c.callee { if matches!(&**callee, SExpr::Call(_)) { if !c.args.is_empty() { return Err("Nexa v1 closures take no arguments".into()); } let callee_ty = check_expr(callee, env, fns, classes, generics, insts)?; if callee_ty != Ty::ClosureNumber { return Err("only a closure value can be invoked this way".into()); } return Ok(Ty::Number); } } let name = match &c.callee { Callee::Expr(x) => match &**x { SExpr::Ident(i) => i.sym.to_string(), SExpr::Member(m) if matches!(&m.obj.as_ref(), SExpr::Ident(i) if i.sym == "console") && matches!(&m.prop, MemberProp::Ident(i) if i.sym == "log") => "console.log".into(),                 SExpr::Member(m) if matches!(&m.obj.as_ref(), SExpr::Ident(i) if i.sym == "std") && matches!(&m.prop, MemberProp::Ident(i) if i.sym == "log" || i.sym == "in" || i.sym == "parseNumber" || i.sym == "toCString" || i.sym == "fromCString" || i.sym == "funcPtr" || i.sym == "strlen" || i.sym == "charAt" || i.sym == "toF64" || i.sym == "toF32" || i.sym == "toInt" || i.sym == "syscall" || i.sym == "load8" || i.sym == "store8" || i.sym == "load16" || i.sym == "store16" || i.sym == "load32" || i.sym == "store32" || i.sym == "load64" || i.sym == "store64" || i.sym == "ptrAdd" || i.sym == "ptrToNum" || i.sym == "numToPtr") => { let MemberProp::Ident(pi) = &m.prop else { unreachable!() }; format!("std.{}", pi.sym) }, SExpr::Member(m) if matches!(&m.obj.as_ref(), SExpr::Member(inner) if matches!(&inner.obj.as_ref(), SExpr::Ident(i) if i.sym == "std") && matches!(&inner.prop, MemberProp::Ident(i) if i.sym == "process")) && matches!(&m.prop, MemberProp::Ident(i) if i.sym == "exec1" || i.sym == "exec2" || i.sym == "pipe" || i.sym == "pipeReadFd" || i.sym == "pipeWriteFd") => { let MemberProp::Ident(pi) = &m.prop else { unreachable!() }; format!("std.process.{}", pi.sym) }, SExpr::Member(m) if ns_callee(&m.obj, &m.prop).is_some() => ns_callee(&m.obj, &m.prop).unwrap(), SExpr::Member(m) => { if let MemberProp::Ident(method_ident) = &m.prop { let method_name = method_ident.sym.to_string(); let obj_ty = check_expr(&m.obj, env, fns, classes, generics, insts)?; if let Ty::Class(cls_name) = obj_ty { let sig_name = format!("{}.{}", cls_name, method_name); let sig = fns.get(&sig_name).ok_or_else(|| format!("unknown method {}.{}", cls_name, method_name))?.clone(); if sig.params.len() - 1 != c.args.len() { return Err(format!("method {} expects {} arguments", sig_name, sig.params.len() - 1)); } for (p, a) in sig.params.iter().skip(1).zip(&c.args) { let t = if let SExpr::Object(obj) = &*a.expr { check_object_literal(obj, *p, env, fns, classes, generics, insts)? } else { check_expr(&a.expr, env, fns, classes, generics, insts)? }; if !assignable(*p, t, classes)? { return Err(format!("argument type {t:?} does not match {p:?}")); } } return Ok(sig.ret); } } return Err("cannot call method on non-class type".into()); } _ => return Err("Nexa calls require a named function".into()) }, _ => return Err("unsupported call target".into()) }; let name = if name == "console.log" { "std.log".to_string() } else { name };
         if let Some(op) = stdlib::StdOp::of(&name) {
             let arg_types;
@@ -332,7 +396,7 @@ fn check_expr_inner(e: &SExpr, env: &mut HashMap<String, Ty>, fns: &mut HashMap<
             }
             return stdlib::check_call(op, c.args.len(), &arg_types, func_ptr_literal.as_deref(), env, fns);
         } if c.type_args.is_some() && !generics.contains_key(&name) { return Err(format!("type arguments are only allowed when calling generic functions; {name} is not generic")); } if let Some(sig) = generics.get(&name) { let Some(targs) = c.type_args.as_deref().map(|t| t.params.as_slice()) else { return Err(format!("generic function {name} requires an explicit type instantiation at every call site, e.g. {name}<number>(...)")); }; if targs.len() != 1 { return Err("Nexa supports only a single type argument per generic call".into()); } let ty = resolve_type_arg(&targs[0])?; if matches!(ty, Ty::Void | Ty::Any) { return Err(format!("cannot instantiate {name} with void or any")); } if let Some(bound) = sig.bound { if !assignable(bound, ty, classes)? { return Err(format!("type argument {ty:?} does not satisfy bound {bound:?} for generic function {name}")); } } let subst = |g: &GTy| match g { GTy::Concrete(t) => *t, GTy::Param => ty }; if sig.params.len() != c.args.len() { return Err(format!("function {name} expects {} arguments", sig.params.len())); } for (p, a) in sig.params.iter().zip(&c.args) { let expected = subst(p); let t = if let SExpr::Object(obj) = &*a.expr { check_object_literal(obj, expected, env, fns, classes, generics, insts)? } else { check_expr(&a.expr, env, fns, classes, generics, insts)? }; if !assignable(expected, t, classes)? { return Err(format!("argument type {t:?} does not match {expected:?}")); } } insts.push((name.clone(), ty)); return Ok(subst(&sig.ret)); } if env.get(&name) == Some(&Ty::ClosureNumber) { if !c.args.is_empty() { return Err("Nexa v1 closures take no arguments".into()); } return Ok(Ty::Number); } if fns.get(&name).is_some_and(|sig| sig.ret == Ty::Any) { ensure_inferred_return(&name, fns, classes, generics, insts)?; } let sig = fns.get(&name).ok_or_else(|| format!("unknown function {name}"))?.clone(); if sig.params.len() != c.args.len() { return Err(format!("function {name} expects {} arguments", sig.params.len())); } for (p, a) in sig.params.iter().zip(&c.args) { let t = if let SExpr::Object(obj) = &*a.expr { check_object_literal(obj, *p, env, fns, classes, generics, insts)? } else { check_expr(&a.expr, env, fns, classes, generics, insts)? }; if !assignable(*p, t, classes)? { return Err(format!("argument type {t:?} does not match {p:?}")); } } Ok(sig.ret) }
-        SExpr::New(n) => { let class_name = match &*n.callee { SExpr::Ident(i) => Some(i.sym.to_string()), SExpr::Member(m) => ns_callee(&m.obj, &m.prop), _ => None }; if let Some(class_name) = class_name { if class_name == "Array" { if n.args.as_deref().map_or(true, |a| a.is_empty()) || n.args.as_deref().unwrap().len() != 1 { return Err("new Array<T>(n) requires exactly one size argument".into()); } if !compatible(Ty::Number, check_expr(&n.args.as_deref().unwrap()[0].expr, env, fns, classes, generics, insts)?) { return Err("array size must be a number".into()); } let elem = n.type_args.as_deref().and_then(|t| t.params.first()).map(|t| resolve_type_arg(t)).transpose()?.unwrap_or(Ty::Number); if !matches!(elem, Ty::Number | Ty::F32 | Ty::F64) { return Err("new Array requires a number, f32, or f64 element type".into()); } return Ok(match elem { Ty::F32 => Ty::Float32Array, Ty::F64 => Ty::Float64Array, _ => Ty::NumberArray }); } let cls = classes.get(&class_name).ok_or_else(|| format!("unknown class {class_name}"))?; let ctor_name = &cls.constructor_name; let sig = fns.get(ctor_name).ok_or_else(|| format!("unknown constructor {ctor_name}"))?; if sig.params.len() != n.args.as_deref().unwrap_or(&[]).len() + 1 { return Err(format!("constructor {} expects {} arguments (including implicit this)", ctor_name, sig.params.len())); } Ok(Ty::Class(leak_str(&class_name))) } else { Err("new requires a class name".into()) } }
+        SExpr::New(n) => { let class_name = match &*n.callee { SExpr::Ident(i) => Some(i.sym.to_string()), SExpr::Member(m) => ns_callee(&m.obj, &m.prop), _ => None }; if let Some(class_name) = class_name { if class_name == "Array" { if n.args.as_deref().map_or(true, |a| a.is_empty()) || n.args.as_deref().unwrap().len() != 1 { return Err("new Array<T>(n) requires exactly one size argument".into()); } if !compatible(Ty::Number, check_expr(&n.args.as_deref().unwrap()[0].expr, env, fns, classes, generics, insts)?) { return Err("array size must be a number".into()); } let elem = n.type_args.as_deref().and_then(|t| t.params.first()).map(|t| resolve_type_arg(t)).transpose()?.unwrap_or(Ty::Number); if !matches!(elem, Ty::Number | Ty::String | Ty::F32 | Ty::F64) { return Err("new Array requires a number, string, f32, or f64 element type".into()); } return Ok(match elem { Ty::String => Ty::StringArray, Ty::F32 => Ty::Float32Array, Ty::F64 => Ty::Float64Array, _ => Ty::NumberArray }); } let cls = classes.get(&class_name).ok_or_else(|| format!("unknown class {class_name}"))?; let ctor_name = &cls.constructor_name; let sig = fns.get(ctor_name).ok_or_else(|| format!("unknown constructor {ctor_name}"))?; if sig.params.len() != n.args.as_deref().unwrap_or(&[]).len() + 1 { return Err(format!("constructor {} expects {} arguments (including implicit this)", ctor_name, sig.params.len())); } Ok(Ty::Class(leak_str(&class_name))) } else { Err("new requires a class name".into()) } }
         SExpr::Arrow(a) => {
             if !a.params.is_empty() { return Err("Nexa v1 closures take no arguments".into()); }
             if a.type_params.is_some() { return Err("generic closures are not supported; use a generic function declaration".into()); }
@@ -353,6 +417,24 @@ fn check_stmt(s: &SStmt, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String
 }
 
 fn check_stmt_inner(s: &SStmt, env: &mut HashMap<String, Ty>, fns: &mut HashMap<String, FnSig>, classes: &mut HashMap<String, ClassDef>, ret: Ty, generics: &HashMap<String, GenSig>, insts: &mut Vec<(String, Ty)>) -> Result<(), String> {
+    if let SStmt::ForOf(loop_stmt) = s {
+        let element_type = match check_expr(&loop_stmt.right, env, fns, classes, generics, insts)? {
+            Ty::StringArray => Some(Ty::String),
+            Ty::NumberArray => Some(Ty::Number),
+            Ty::Float32Array => Some(Ty::F32),
+            Ty::Float64Array => Some(Ty::F64),
+            Ty::String => Some(Ty::String),
+            _ => None,
+        };
+        if let Some(element_type) = element_type {
+            let name = match &loop_stmt.left {
+                swc_ecma_ast::ForHead::VarDecl(v) if v.kind == swc_ecma_ast::VarDeclKind::Const && v.decls.len() == 1 => match &v.decls[0].name { Pat::Ident(b) => b.id.sym.to_string(), _ => return Err("Nexa for...of requires a single identifier binder".into()) },
+                _ => return Err("Nexa v1 for...of supports only a `const x of ...` declaration".into()),
+            };
+            env.insert(name, element_type);
+            return check_stmt(&loop_stmt.body, env, fns, classes, ret, generics, insts);
+        }
+    }
     match s {
         SStmt::Decl(Decl::Var(v)) => for d in &v.decls { let Pat::Ident(i) = &d.name else { return Err("Nexa local declarations require identifiers".into()); }; let actual = match d.init.as_ref() { Some(init) => { let declared_ann = type_annotation(i.type_ann.as_deref())?; if let SExpr::Object(obj) = &**init { let expected = declared_ann.ok_or_else(|| format!("object literal initializer for `{}` requires an explicit named interface annotation", i.id.sym))?; check_object_literal(obj, expected, env, fns, classes, generics, insts)? } else { check_expr(init, env, fns, classes, generics, insts)? } } None => Ty::Any }; if actual == Ty::Any { return Err(format!("Nexa requires an initializer or concrete annotation for {}", i.id.sym)); } let declared = type_annotation(i.type_ann.as_deref())?.unwrap_or(actual); if !assignable(declared, actual, classes)? { return Err(format!("initializer type {actual:?} does not match {declared:?}")); } env.insert(i.id.sym.to_string(), declared); },
         SStmt::Decl(Decl::Class(c)) => {
@@ -744,7 +826,7 @@ fn check_module_with_externs_inner(module: &SwcModule, externs: &HashMap<String,
                 let name = p.id.sym.to_string();
                 if globals.contains_key(&name) || fns.contains_key(&name) || classes.contains_key(&name) { return Err(format!("duplicate top-level declaration `{name}`")); }
                 let ty = required_type(p.type_ann.as_deref(), "module next to global")?;
-                if !matches!(ty, Ty::Number | Ty::Boolean | Ty::String | Ty::F32 | Ty::F64) { return Err(format!("top-level global `{name}` must be number, boolean, string, f32, or f64; got {ty:?}")); }
+            if !matches!(ty, Ty::Number | Ty::I64 | Ty::U64 | Ty::Boolean | Ty::String | Ty::F32 | Ty::F64) { return Err(format!("top-level global `{name}` must be numeric, boolean, or string; got {ty:?}")); }
                 let init = v.decls[0].init.as_deref().ok_or_else(|| format!("top-level global `{name}` requires an initializer"))?.clone();
                 global_index.insert(name.clone(), global_decls.len());
                 global_decls.push((name.clone(), ty, init));
@@ -765,12 +847,12 @@ fn check_module_with_externs_inner(module: &SwcModule, externs: &HashMap<String,
                 }
             }
         }
-        GLOBAL_ENV.lock().unwrap().clone_from(&declared);
+        GLOBAL_ENV.with(|c| c.borrow_mut().clone_from(&declared));
         let init_ty = check_expr(init, &mut HashMap::new(), &mut fns, &mut classes, &generics, &mut insts)?;
         if !assignable(*ty, init_ty, &classes)? { return Err(format!("initializer type {init_ty:?} for global `{name}` does not match declared type {ty:?}")); }
         declared.insert(name.clone(), *ty);
     }
-    GLOBAL_ENV.lock().unwrap().clone_from(&globals);
+    GLOBAL_ENV.with(|c| c.borrow_mut().clone_from(&globals));
     let mut inferred_returns = HashMap::new();
     for item in &module.body {
         set_fallback_span(item.span());
@@ -868,7 +950,7 @@ fn check_module_with_externs_inner(module: &SwcModule, externs: &HashMap<String,
         ACTIVE_INST.with(|c| *c.borrow_mut() = None);
         body_result?;
     }
-    GLOBAL_ENV.lock().unwrap().clear();
+    GLOBAL_ENV.with(|c| c.borrow_mut().clear());
     ACTIVE_INTERFACES.with(|s| *s.borrow_mut() = HashMap::new());
     ACTIVE_NAMESPACES.with(|s| *s.borrow_mut() = HashMap::new());
     Ok(inferred_returns)

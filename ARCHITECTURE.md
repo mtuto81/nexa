@@ -1,13 +1,24 @@
 # Nexa native runtime architecture
 
+## Compiler pipeline
+
+The production driver parses TypeScript with SWC, checks that module, and
+lowers the same AST to Nexa's native HIR in `src/lowering.rs`. The HIR is then
+monomorphized and emitted by Cranelift. The old hand-written parser is retained
+only for historical unit tests; it is not part of the compiler binary.
+Nexa-specific `unsafe` and `defer` markers are blanked for SWC while preserving
+byte offsets, and restored or checked by the adapter using the original source.
+
 ## Core representation strategy
 
-Nexa uses type-directed monomorphization. The Rust type checker annotates the
-SSA IR with concrete types, and Cranelift receives raw machine values whenever
-the type is fully known:
+Nexa uses type-directed monomorphization. The Rust type checker resolves
+concrete types before lowering, and Cranelift receives raw machine values
+whenever the type is fully known:
 
 ```text
-number  → i64/f64 machine value
+number  → IEEE-754 binary64 (`f64`)
+i64     → signed 64-bit integer
+u64     → unsigned 64-bit integer
 boolean → i8/i64 machine value
 string  → pointer + length / runtime string handle
 class   → typed fixed-layout pointer
@@ -36,7 +47,7 @@ code pointer + environment pointer
 ```
 
 The capture analysis runs before Cranelift lowering. Non-captured locals remain
-ordinary SSA values or stack slots. Captured mutable locals are placed in
+ordinary Cranelift values or stack slots. Captured mutable locals are placed in
 heap cells shared by the enclosing function and closure environment, preserving
 TypeScript/JavaScript capture-by-reference behavior.
 

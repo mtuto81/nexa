@@ -12,42 +12,54 @@ use crate::ir::Ty;
 use crate::stdlib;
 use crate::{leak_str, ClassDecl, Expr, ExternSig, Fun, GlobalDecl, InterfaceDecl, Stmt};
 
-fn inferred_ir_type(e: &Expr) -> ir::IrType { match e { Expr::Num(_) => ir::IrType::Number, Expr::FNum(_) => ir::IrType::F64, Expr::Bool(_) => ir::IrType::Boolean, Expr::Closure(_) => ir::IrType::ClosureNumber, Expr::CallClosure(_) => ir::IrType::Number, Expr::Str(_) => ir::IrType::String, Expr::New(name, _) => ir::IrType::Class(leak_str(name)), Expr::ObjectLiteral(name, _) => ir::IrType::Class(leak_str(name)), Expr::FieldAccess(_, _) => ir::IrType::Number, _ => ir::IrType::Any } }
+fn inferred_ir_type(e: &Expr) -> ir::IrType { match e { Expr::Num(_) | Expr::UNum(_) => ir::IrType::Number, Expr::FNum(_) => ir::IrType::F64, Expr::Bool(_) => ir::IrType::Boolean, Expr::Closure(_) => ir::IrType::ClosureNumber, Expr::CallClosure(_) => ir::IrType::Number, Expr::Str(_) => ir::IrType::String, Expr::New(name, _) => ir::IrType::Class(leak_str(name)), Expr::ObjectLiteral(name, _) => ir::IrType::Class(leak_str(name)), Expr::FieldAccess(_, _) => ir::IrType::Number, _ => ir::IrType::Any } }
 fn add_ref(name: &str, refs: &mut Vec<String>) { if !refs.iter().any(|x| x == name) { refs.push(name.to_string()); } }
-fn collect_expr_refs(e: &Expr, refs: &mut Vec<String>, mutated: &mut HashSet<String>) -> Result<(), String> { match e { Expr::Var(n) => add_ref(n, refs), Expr::Bin(a, _, b) => { collect_expr_refs(a, refs, mutated)?; collect_expr_refs(b, refs, mutated)?; }, Expr::Unary(_, x) => collect_expr_refs(x, refs, mutated)?, Expr::Index(a, i) => { collect_expr_refs(a, refs, mutated)?; collect_expr_refs(i, refs, mutated)?; }, Expr::Call(_, args) | Expr::CallGeneric(_, _, args) => for a in args { collect_expr_refs(a, refs, mutated)?; }, Expr::CallClosure(callee) => collect_expr_refs(callee, refs, mutated)?, Expr::FieldAccess(obj, _) => collect_expr_refs(obj, refs, mutated)?, Expr::MethodCall(obj, _, args) => { collect_expr_refs(obj, refs, mutated)?; for a in args { collect_expr_refs(a, refs, mutated)?; } }, Expr::Array(elems) => for a in elems { collect_expr_refs(a, refs, mutated)?; }, Expr::ObjectLiteral(_, fields) => for (_, v) in fields { collect_expr_refs(v, refs, mutated)?; }, Expr::Closure(_) => return Err("nested closures are not supported in Nexa v1".into()), Expr::Num(_) | Expr::FNum(_) | Expr::Bool(_) | Expr::Str(_) | Expr::New(_, _) => {} } Ok(()) }
+fn collect_expr_refs(e: &Expr, refs: &mut Vec<String>, mutated: &mut HashSet<String>) -> Result<(), String> { match e { Expr::Var(n) => add_ref(n, refs), Expr::Bin(a, _, b) => { collect_expr_refs(a, refs, mutated)?; collect_expr_refs(b, refs, mutated)?; }, Expr::Unary(_, x) => collect_expr_refs(x, refs, mutated)?, Expr::Index(a, i) => { collect_expr_refs(a, refs, mutated)?; collect_expr_refs(i, refs, mutated)?; }, Expr::Call(_, args) | Expr::CallGeneric(_, _, args) => for a in args { collect_expr_refs(a, refs, mutated)?; }, Expr::CallClosure(callee) => collect_expr_refs(callee, refs, mutated)?, Expr::FieldAccess(obj, _) => collect_expr_refs(obj, refs, mutated)?, Expr::MethodCall(obj, _, args) => { collect_expr_refs(obj, refs, mutated)?; for a in args { collect_expr_refs(a, refs, mutated)?; } }, Expr::Array(elems) => for a in elems { collect_expr_refs(a, refs, mutated)?; }, Expr::ObjectLiteral(_, fields) => for (_, v) in fields { collect_expr_refs(v, refs, mutated)?; }, Expr::Closure(_) => return Err("nested closures are not supported in Nexa v1".into()), Expr::Num(_) | Expr::UNum(_) | Expr::FNum(_) | Expr::Bool(_) | Expr::Str(_) | Expr::New(_, _) => {} } Ok(()) }
 fn collect_stmt_refs(s: &Stmt, refs: &mut Vec<String>, mutated: &mut HashSet<String>) -> Result<(), String> { match s { Stmt::Let(_, _, e) | Stmt::Return(e) | Stmt::Expr(e) => collect_expr_refs(e, refs, mutated)?, Stmt::Assign(n, e) => { add_ref(n, refs); mutated.insert(n.clone()); collect_expr_refs(e, refs, mutated)?; }, Stmt::FieldAssign(obj, _, e) => { collect_expr_refs(obj, refs, mutated)?; collect_expr_refs(e, refs, mutated)?; }, Stmt::IndexAssign(a, i, e) => { collect_expr_refs(a, refs, mutated)?; collect_expr_refs(i, refs, mutated)?; collect_expr_refs(e, refs, mutated)?; }, Stmt::Block(body) | Stmt::Defer(body) => for s in body { collect_stmt_refs(s, refs, mutated)?; }, Stmt::If(c, yes, no) => { collect_expr_refs(c, refs, mutated)?; for s in yes.iter().chain(no) { collect_stmt_refs(s, refs, mutated)?; } }, Stmt::While(c, body) => { collect_expr_refs(c, refs, mutated)?; for s in body { collect_stmt_refs(s, refs, mutated)?; } }, Stmt::For(init, c, update, body) => { collect_stmt_refs(init, refs, mutated)?; collect_expr_refs(c, refs, mutated)?; collect_stmt_refs(update, refs, mutated)?; for s in body { collect_stmt_refs(s, refs, mutated)?; } }, Stmt::ForOf(iter, bname, body) => { add_ref(bname, refs); collect_expr_refs(iter, refs, mutated)?; for s in body { collect_stmt_refs(s, refs, mutated)?; } } } Ok(()) }
-fn find_closure_expr(e: &Expr, found: &mut Vec<Vec<Stmt>>) -> Result<(), String> { match e { Expr::Closure(body) => { found.push(body.clone()); }, Expr::Bin(a, _, b) => { find_closure_expr(a, found)?; find_closure_expr(b, found)?; }, Expr::Unary(_, x) => find_closure_expr(x, found)?, Expr::Index(a, i) => { find_closure_expr(a, found)?; find_closure_expr(i, found)?; }, Expr::Call(_, args) | Expr::CallGeneric(_, _, args) => for a in args { find_closure_expr(a, found)?; }, Expr::CallClosure(callee) => find_closure_expr(callee, found)?, Expr::FieldAccess(obj, _) => find_closure_expr(obj, found)?, Expr::MethodCall(obj, _, args) => { find_closure_expr(obj, found)?; for a in args { find_closure_expr(a, found)?; } }, Expr::Array(elems) => for a in elems { find_closure_expr(a, found)?; }, Expr::ObjectLiteral(_, fields) => for (_, v) in fields { find_closure_expr(v, found)?; }, Expr::Num(_) | Expr::FNum(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) | Expr::New(_, _) => {} } Ok(()) }
+fn find_closure_expr(e: &Expr, found: &mut Vec<Vec<Stmt>>) -> Result<(), String> { match e { Expr::Closure(body) => { found.push(body.clone()); }, Expr::Bin(a, _, b) => { find_closure_expr(a, found)?; find_closure_expr(b, found)?; }, Expr::Unary(_, x) => find_closure_expr(x, found)?, Expr::Index(a, i) => { find_closure_expr(a, found)?; find_closure_expr(i, found)?; }, Expr::Call(_, args) | Expr::CallGeneric(_, _, args) => for a in args { find_closure_expr(a, found)?; }, Expr::CallClosure(callee) => find_closure_expr(callee, found)?, Expr::FieldAccess(obj, _) => find_closure_expr(obj, found)?, Expr::MethodCall(obj, _, args) => { find_closure_expr(obj, found)?; for a in args { find_closure_expr(a, found)?; } }, Expr::Array(elems) => for a in elems { find_closure_expr(a, found)?; }, Expr::ObjectLiteral(_, fields) => for (_, v) in fields { find_closure_expr(v, found)?; }, Expr::Num(_) | Expr::UNum(_) | Expr::FNum(_) | Expr::Bool(_) | Expr::Str(_) | Expr::Var(_) | Expr::New(_, _) => {} } Ok(()) }
 fn find_closure_stmt(s: &Stmt, found: &mut Vec<Vec<Stmt>>) -> Result<(), String> { match s { Stmt::Let(_, _, e) | Stmt::Return(e) | Stmt::Expr(e) => find_closure_expr(e, found)?, Stmt::Assign(_, e) => find_closure_expr(e, found)?, Stmt::FieldAssign(obj, _, e) => { find_closure_expr(obj, found)?; find_closure_expr(e, found)?; }, Stmt::IndexAssign(a, i, e) => { find_closure_expr(a, found)?; find_closure_expr(i, found)?; find_closure_expr(e, found)?; }, Stmt::Block(body) | Stmt::Defer(body) => for s in body { find_closure_stmt(s, found)?; }, Stmt::If(c, yes, no) => { find_closure_expr(c, found)?; for s in yes.iter().chain(no) { find_closure_stmt(s, found)?; } }, Stmt::While(c, body) => { find_closure_expr(c, found)?; for s in body { find_closure_stmt(s, found)?; } }, Stmt::For(init, c, update, body) => { find_closure_stmt(init, found)?; find_closure_expr(c, found)?; find_closure_stmt(update, found)?; for s in body { find_closure_stmt(s, found)?; } }, Stmt::ForOf(iter, _, body) => { find_closure_expr(iter, found)?; for s in body { find_closure_stmt(s, found)?; } } } Ok(()) }
 fn collect_outer_mutations(s: &Stmt, mutated: &mut HashSet<String>) { match s { Stmt::Assign(n, _) => { mutated.insert(n.clone()); }, Stmt::Block(body) | Stmt::Defer(body) => for x in body { collect_outer_mutations(x, mutated); }, Stmt::If(_, yes, no) => for x in yes.iter().chain(no) { collect_outer_mutations(x, mutated); }, Stmt::While(_, body) => for x in body { collect_outer_mutations(x, mutated); }, Stmt::For(init, _, update, body) => { collect_outer_mutations(init, mutated); collect_outer_mutations(update, mutated); for x in body { collect_outer_mutations(x, mutated); } }, Stmt::ForOf(_, _, body) => { for x in body { collect_outer_mutations(x, mutated); } }, Stmt::Let(_, _, _) | Stmt::Return(_) | Stmt::Expr(_) | Stmt::IndexAssign(_, _, _) | Stmt::FieldAssign(_, _, _) => {} } }
 fn collect_defers(stmts: &[Stmt], out: &mut Vec<Vec<Stmt>>) { for s in stmts { match s { Stmt::Defer(body) => out.push(body.clone()), Stmt::If(_, yes, no) => { collect_defers(yes, out); collect_defers(no, out); }, Stmt::While(_, body) | Stmt::Block(body) | Stmt::ForOf(_, _, body) => collect_defers(body, out), Stmt::For(init, _, update, body) => { collect_defers(std::slice::from_ref(&**init), out); collect_defers(std::slice::from_ref(&**update), out); collect_defers(body, out); }, _ => {} } } }
 
 fn ir_val_type(t: ir::IrType) -> types::Type {
     match t {
+        ir::IrType::Number | ir::IrType::F64 => types::F64,
+        ir::IrType::I64 | ir::IrType::U64 => types::I64,
         ir::IrType::F32 => types::F32,
-        ir::IrType::F64 => types::F64,
         _ => types::I64,
     }
 }
-fn is_float(t: ir::IrType) -> bool { t == ir::IrType::F32 || t == ir::IrType::F64 }
+fn is_float(t: ir::IrType) -> bool { matches!(t, ir::IrType::Number | ir::IrType::F32 | ir::IrType::F64) }
 fn array_elem_kind(kind: ir::IrType) -> ir::IrType {
     match kind {
         ir::IrType::Float32Array => ir::IrType::F32,
         ir::IrType::Float64Array => ir::IrType::F64,
+        ir::IrType::StringArray => ir::IrType::String,
         _ => ir::IrType::Number,
     }
 }
 fn promote_to(a: ir::IrType, b: ir::IrType) -> ir::IrType {
-    if a == ir::IrType::F32 && b == ir::IrType::F32 { ir::IrType::F32 }
+    if a == ir::IrType::Number || b == ir::IrType::Number { ir::IrType::Number }
+    else if a == ir::IrType::F32 && b == ir::IrType::F32 { ir::IrType::F32 }
     else if is_float(a) || is_float(b) { ir::IrType::F64 }
+    else if a == ir::IrType::U64 && b == ir::IrType::U64 { ir::IrType::U64 }
+    else if a == ir::IrType::I64 && b == ir::IrType::I64 { ir::IrType::I64 }
     else { ir::IrType::Number }
 }
 fn coerce(b: &mut FunctionBuilder, val: Value, src: ir::IrType, dst: ir::IrType) -> Value {
     use ir::IrType::*;
     match (src, dst) {
-        (Number, F32) => b.ins().fcvt_from_sint(types::F32, val),
-        (Number, F64) => b.ins().fcvt_from_sint(types::F64, val),
+        (I64, Number | F64) => b.ins().fcvt_from_sint(types::F64, val),
+        (U64, Number | F64) => b.ins().fcvt_from_uint(types::F64, val),
+        (Number | F64, I64) => b.ins().fcvt_to_sint(types::I64, val),
+        (Number | F64, U64) => b.ins().fcvt_to_uint(types::I64, val),
+        (Number | F64, F32) => b.ins().fdemote(types::F32, val),
         (F32, F64) => b.ins().fpromote(types::F64, val),
-        (F64, F32) => b.ins().fdemote(types::F32, val),
+        (F32, Number) => b.ins().fpromote(types::F64, val),
+        (I64, F32) => b.ins().fcvt_from_sint(types::F32, val),
+        (U64, F32) => b.ins().fcvt_from_uint(types::F32, val),
+        (F32, I64) => b.ins().fcvt_to_sint(types::I64, val),
+        (F32, U64) => b.ins().fcvt_to_uint(types::I64, val),
         _ => val,
     }
 }
@@ -58,6 +70,7 @@ fn needs_rc(t: ir::IrType) -> bool {
         t,
         ir::IrType::String
             | ir::IrType::NumberArray
+            | ir::IrType::StringArray
             | ir::IrType::Float32Array
             | ir::IrType::Float64Array
             | ir::IrType::ClosureNumber
@@ -123,7 +136,7 @@ pub(crate) struct Compiler {
     active_kinds: HashMap<String, ir::IrType>, active_cells: HashSet<String>,
     cell_vars: HashMap<String, Variable>, current_func: String,
     closure_index: HashMap<String, usize>,
-    print_i64: FuncId, print_bool: FuncId, print_str: FuncId, print_f64: FuncId, print_f32: FuncId,
+    print_i64: FuncId, print_u64: FuncId, print_bool: FuncId, print_str: FuncId, print_f64: FuncId, print_f32: FuncId,
     array_new: FuncId, array_get: FuncId, array_set: FuncId, array_get_f32: FuncId, array_set_f32: FuncId, concat_str: FuncId,
     env_new: FuncId, env_get: FuncId, env_set: FuncId,
     cell_new: FuncId, cell_get: FuncId, cell_set: FuncId,
@@ -224,19 +237,95 @@ struct ExternAbi {
 // they can never collide with the libc symbols the Rust runtime links against
 // (socket, bind, exit, wait, ...). `main` must keep its real name because it
 // is the process entry point.
-fn fn_symbol(name: &str) -> String {
-    if name == "main" { "main".to_string() } else { format!("nexa_fn_{name}") }
-}
+fn fn_symbol(name: &str) -> String { format!("nexa_fn_{name}") }
 impl Compiler {
-    pub(crate) fn new() -> Result<Self, String> { let isa = cranelift_codegen::isa::lookup(target_lexicon::HOST).map_err(|e| e.to_string())?.finish(settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?; let b = ObjectBuilder::new(isa, "nexa", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?; let m = ObjectModule::new(b); let mut c = Self { m, funcs: HashMap::new(), returns: HashMap::new(), closures: HashMap::new(), closure_defs: HashMap::new(), active_kinds: HashMap::new(), active_cells: HashSet::new(), cell_vars: HashMap::new(), current_func: String::new(), closure_index: HashMap::new(), print_i64: FuncId::from_u32(0), print_bool: FuncId::from_u32(0), print_str: FuncId::from_u32(0), print_f64: FuncId::from_u32(0), print_f32: FuncId::from_u32(0), array_new: FuncId::from_u32(0), array_get: FuncId::from_u32(0), array_set: FuncId::from_u32(0), array_get_f32: FuncId::from_u32(0), array_set_f32: FuncId::from_u32(0), concat_str: FuncId::from_u32(0), env_new: FuncId::from_u32(0), env_get: FuncId::from_u32(0), env_set: FuncId::from_u32(0), cell_new: FuncId::from_u32(0), cell_get: FuncId::from_u32(0), cell_set: FuncId::from_u32(0), closure_new: FuncId::from_u32(0), closure_call: FuncId::from_u32(0), rc_inc: FuncId::from_u32(0), rc_dec: FuncId::from_u32(0), free: FuncId::from_u32(0), stdin_line: FuncId::from_u32(0), parse_number: FuncId::from_u32(0), from_cstring: FuncId::from_u32(0), string_from_cstr: FuncId::from_u32(0), str_eq: FuncId::from_u32(0), strlen: FuncId::from_u32(0), char_at: FuncId::from_u32(0), proc_exec1: FuncId::from_u32(0), proc_exec2: FuncId::from_u32(0), proc_pipe: FuncId::from_u32(0), proc_pipe_read: FuncId::from_u32(0), proc_pipe_write: FuncId::from_u32(0), syscall: FuncId::from_u32(0), strings: HashMap::new(), class_new: FuncId::from_u32(0), class_defs: HashMap::new(), extern_funcs: HashMap::new(), extern_abis: HashMap::new(), extern_rets: HashMap::new(), globals: HashMap::new(), class_sizes: HashMap::new(), class_offsets: HashMap::new(), class_rc_masks: HashMap::new(), interface_defs: Vec::new(), param_types: HashMap::new(), extern_param_types: HashMap::new(), deferred: Vec::new(), captured_mutables: HashSet::new(), borrowed_vars: HashSet::new(), temp_index: 0, pending_temps: Vec::new() }; c.print_i64 = c.import("nexa_print_i64", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_bool = c.import("nexa_print_bool", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_str = c.import("nexa_print_cstr", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_new = c.import("nexa_array_new", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_get = c.import("nexa_array_get", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_set = c.import("nexa_array_set", vec![AbiParam::new(types::I64), AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
+    fn emit_as(&mut self, b: &mut FunctionBuilder, e: &Expr, vars: &HashMap<String, Variable>, dst: ir::IrType) -> Result<Value, String> {
+        let exact_integer = matches!(dst, ir::IrType::I64 | ir::IrType::U64 | ir::IrType::Pointer);
+        let value = match e {
+            Expr::Num(x) if exact_integer => b.ins().iconst(types::I64, *x),
+            Expr::UNum(x) if exact_integer => b.ins().iconst(types::I64, *x as i64),
+            Expr::Unary('-', inner) if exact_integer => match inner.as_ref() {
+                Expr::Num(x) => b.ins().iconst(types::I64, x.wrapping_neg()),
+                Expr::UNum(x) => b.ins().iconst(types::I64, (0u64.wrapping_sub(*x)) as i64),
+                _ => { let raw = self.emit(b, e, vars)?; return Ok(coerce(b, raw, self.expr_kind(e), dst)); }
+            },
+            _ => {
+                let raw = self.emit(b, e, vars)?;
+                let actual = b.func.dfg.value_type(raw);
+                return Ok(match dst {
+                    ir::IrType::I64 | ir::IrType::Pointer | ir::IrType::Boolean if actual == types::I64 => raw,
+                    ir::IrType::U64 if actual == types::I64 => raw,
+                    ir::IrType::I64 | ir::IrType::Pointer if actual == types::F64 => b.ins().fcvt_to_sint(types::I64, raw),
+                    ir::IrType::U64 if actual == types::F64 => b.ins().fcvt_to_uint(types::I64, raw),
+                    ir::IrType::Number | ir::IrType::F64 if actual == types::F64 => raw,
+                    ir::IrType::Number | ir::IrType::F64 if actual == types::I64 => {
+                        if self.expr_kind(e) == ir::IrType::U64 {
+                            b.ins().fcvt_from_uint(types::F64, raw)
+                        } else {
+                            b.ins().fcvt_from_sint(types::F64, raw)
+                        }
+                    }
+                    ir::IrType::F32 if actual == types::F32 => raw,
+                    _ => coerce(b, raw, self.expr_kind(e), dst),
+                });
+            }
+        };
+        Ok(value)
+    }
+    pub(crate) fn new() -> Result<Self, String> { let isa = cranelift_codegen::isa::lookup(target_lexicon::HOST).map_err(|e| e.to_string())?.finish(settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?; let b = ObjectBuilder::new(isa, "nexa", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?; let m = ObjectModule::new(b); let mut c = Self { m, funcs: HashMap::new(), returns: HashMap::new(), closures: HashMap::new(), closure_defs: HashMap::new(), active_kinds: HashMap::new(), active_cells: HashSet::new(), cell_vars: HashMap::new(), current_func: String::new(), closure_index: HashMap::new(), print_i64: FuncId::from_u32(0), print_u64: FuncId::from_u32(0), print_bool: FuncId::from_u32(0), print_str: FuncId::from_u32(0), print_f64: FuncId::from_u32(0), print_f32: FuncId::from_u32(0), array_new: FuncId::from_u32(0), array_get: FuncId::from_u32(0), array_set: FuncId::from_u32(0), array_get_f32: FuncId::from_u32(0), array_set_f32: FuncId::from_u32(0), concat_str: FuncId::from_u32(0), env_new: FuncId::from_u32(0), env_get: FuncId::from_u32(0), env_set: FuncId::from_u32(0), cell_new: FuncId::from_u32(0), cell_get: FuncId::from_u32(0), cell_set: FuncId::from_u32(0), closure_new: FuncId::from_u32(0), closure_call: FuncId::from_u32(0), rc_inc: FuncId::from_u32(0), rc_dec: FuncId::from_u32(0), free: FuncId::from_u32(0), stdin_line: FuncId::from_u32(0), parse_number: FuncId::from_u32(0), from_cstring: FuncId::from_u32(0), string_from_cstr: FuncId::from_u32(0), str_eq: FuncId::from_u32(0), strlen: FuncId::from_u32(0), char_at: FuncId::from_u32(0), proc_exec1: FuncId::from_u32(0), proc_exec2: FuncId::from_u32(0), proc_pipe: FuncId::from_u32(0), proc_pipe_read: FuncId::from_u32(0), proc_pipe_write: FuncId::from_u32(0), syscall: FuncId::from_u32(0), strings: HashMap::new(), class_new: FuncId::from_u32(0), class_defs: HashMap::new(), extern_funcs: HashMap::new(), extern_abis: HashMap::new(), extern_rets: HashMap::new(), globals: HashMap::new(), class_sizes: HashMap::new(), class_offsets: HashMap::new(), class_rc_masks: HashMap::new(), interface_defs: Vec::new(), param_types: HashMap::new(), extern_param_types: HashMap::new(), deferred: Vec::new(), captured_mutables: HashSet::new(), borrowed_vars: HashSet::new(), temp_index: 0, pending_temps: Vec::new() }; c.print_i64 = c.import("nexa_print_i64", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_u64 = c.import("nexa_print_u64", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_bool = c.import("nexa_print_bool", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_str = c.import("nexa_print_cstr", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_new = c.import("nexa_array_new", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_get = c.import("nexa_array_get", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_set = c.import("nexa_array_set", vec![AbiParam::new(types::I64), AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
  c.array_get_f32 = c.import("nexa_array_get_f32", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
  c.array_set_f32 = c.import("nexa_array_set_f32", vec![AbiParam::new(types::I64), AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
  c.print_f64 = c.import("nexa_print_f64", vec![AbiParam::new(types::F64)], vec![AbiParam::new(types::I64)])?;
  c.print_f32 = c.import("nexa_print_f32", vec![AbiParam::new(types::F32)], vec![AbiParam::new(types::I64)])?;
  c.concat_str = c.import("nexa_concat_str", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.env_new = c.import("nexa_env_new", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.rc_inc = c.import("nexa_rc_inc", vec![AbiParam::new(types::I64)], vec![])?; c.rc_dec = c.import("nexa_rc_dec", vec![AbiParam::new(types::I64)], vec![])?; c.free = c.import("nexa_free", vec![AbiParam::new(types::I64)], vec![])?;
   c.env_get = c.import("nexa_env_get", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.env_set = c.import("nexa_env_set", vec![AbiParam::new(types::I64), AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.cell_new = c.import("nexa_cell_new", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.cell_get = c.import("nexa_cell_get", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.cell_set = c.import("nexa_cell_set", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.closure_new = c.import("nexa_closure_new", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.closure_call = c.import("nexa_closure_call", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.stdin_line = c.import("nexa_stdin_line", vec![], vec![AbiParam::new(types::I64)])?; c.parse_number = c.import("nexa_std_parse_number", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.from_cstring = c.import("nexa_from_cstring", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.string_from_cstr = c.import("nexa_string_from_cstr", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.str_eq = c.import("nexa_str_eq", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.strlen = c.import("nexa_strlen", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.char_at = c.import("nexa_char_at", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.proc_exec1 = c.import("nexa_process_exec1", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.proc_exec2 = c.import("nexa_process_exec2", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.proc_pipe = c.import("nexa_process_pipe", vec![], vec![AbiParam::new(types::I64)])?; c.proc_pipe_read = c.import("nexa_process_pipe_read", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.proc_pipe_write = c.import("nexa_process_pipe_write", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
+ let process_args = c.import("nexa_process_args", vec![], vec![AbiParam::new(types::I64)])?;
+ c.funcs.insert("__nexa_runtime_process_args".into(), process_args);
+ let process_env = c.import("nexa_process_env", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
+ c.funcs.insert("__nexa_runtime_process_env".into(), process_env);
+ let process_run = c.import("nexa_process_run", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
+ c.funcs.insert("__nexa_runtime_process_run".into(), process_run);
+ let process_spawn = c.import("nexa_process_spawn", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
+ c.funcs.insert("__nexa_runtime_process_spawn".into(), process_spawn);
+ let process_wait = c.import("nexa_process_wait_child", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
+ c.funcs.insert("__nexa_runtime_process_wait".into(), process_wait);
  c.syscall = c.import("nexa_syscall6", vec![AbiParam::new(types::I64); 7], vec![AbiParam::new(types::I64)])?; c.class_new = c.import("nexa_class_new", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; Ok(c) }
     fn import(&mut self, n: &str, params: Vec<AbiParam>, returns: Vec<AbiParam>) -> Result<FuncId, String> { let mut s = Signature::new(self.m.isa().default_call_conv()); s.params = params; s.returns = returns; self.m.declare_function(n, Linkage::Import, &s).map_err(|e| e.to_string()) }
+    fn define_process_main(&mut self) -> Result<(), String> {
+        let Some(&entry_id) = self.funcs.get("main") else { return Ok(()); };
+        if !self.param_types.get("main").is_some_and(Vec::is_empty) {
+            return Err("main must not take parameters".into());
+        }
+        let ret = self.returns["main"];
+        let mut signature = Signature::new(self.m.isa().default_call_conv());
+        signature.returns.push(AbiParam::new(types::I32));
+        let wrapper_id = self.m.declare_function("main", Linkage::Export, &signature).map_err(|e| e.to_string())?;
+        let mut fun = Function::new();
+        fun.signature = signature;
+        let mut builder_context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut fun, &mut builder_context);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let callee = self.m.declare_func_in_func(entry_id, builder.func);
+        let call = builder.ins().call(callee, &[]);
+        let status = if ret == ir::IrType::Void {
+            builder.ins().iconst(types::I32, 0)
+        } else {
+            let value = builder.func.dfg.inst_results(call)[0];
+            match ret {
+                ir::IrType::Number | ir::IrType::F64 => builder.ins().fcvt_to_sint(types::I32, value),
+                ir::IrType::F32 => builder.ins().fcvt_to_sint(types::I32, value),
+                ir::IrType::I64 | ir::IrType::U64 | ir::IrType::Boolean => builder.ins().ireduce(types::I32, value),
+                _ => return Err("main must return number, an integer type, or void".into()),
+            }
+        };
+        builder.ins().return_(&[status]);
+        builder.seal_all_blocks();
+        builder.finalize();
+        let mut context = cranelift_codegen::Context::for_function(fun);
+        self.m.define_function(wrapper_id, &mut context).map_err(|e| format!("{e:?}"))?;
+        Ok(())
+    }
     /// Populate `class_defs` from the parsed class declarations. Called before
     /// `declare_externs` so struct (class) params/returns can be sized for the
     /// System V AMD64 by-value ABI; `compile` re-runs it (idempotent) so the
@@ -327,7 +416,8 @@ impl Compiler {
             debug_assert_eq!(field.size, if *fty == ir::IrType::F32 { 4 } else { 8 });
             let lane = offset / 8;
             let next = match fty {
-                ir::IrType::Number | ir::IrType::Boolean | ir::IrType::Pointer => ExternLane::Integer,
+                ir::IrType::Number => ExternLane::F64,
+                ir::IrType::I64 | ir::IrType::U64 | ir::IrType::Boolean | ir::IrType::Pointer => ExternLane::Integer,
                 ir::IrType::F32 => if lanes[lane] == Some(ExternLane::F32) { ExternLane::F64 } else { ExternLane::F32 },
                 ir::IrType::F64 => ExternLane::F64,
                 _ => return Err(format!("extern-by-value struct {name} has non-integer field `{fname}` ({fty:?}) that is not FFI-safe; supported fields are number, boolean, Pointer, f32, and f64")),
@@ -344,6 +434,13 @@ impl Compiler {
     }
     pub(crate) fn declare_externs(&mut self, externs: &HashMap<String, ExternSig>) -> Result<(), String> {
         for (name, sig) in externs {
+            // Keep the source signature indexed exactly like the argument
+            // list. Struct parameters occupy entries too, even though their
+            // ABI lowering expands them into one or more machine lanes.
+            self.extern_param_types.insert(
+                name.clone(),
+                sig.params.iter().map(|p| ir::ty_to_ir(*p)).collect(),
+            );
             let mut s = Signature::new(self.m.isa().default_call_conv());
             let mut abi = ExternAbi { params: Vec::new(), ret: ExternRetAbi::Void };
             let ret_ir;
@@ -397,12 +494,10 @@ impl Compiler {
                     Ty::Void => return Err(format!("extern function {name}: void is only valid as a return type")),
                     _ => {
                         let t = ir::ty_to_ir(*p);
-                        s.params.push(AbiParam::new(match t { ir::IrType::F32 => types::F32, ir::IrType::F64 => types::F64, _ => types::I64 }));
-                        if matches!(t, ir::IrType::Number | ir::IrType::Boolean | ir::IrType::Pointer) && next_gpr < 6 { next_gpr += 1; }
-                        if matches!(t, ir::IrType::F32 | ir::IrType::F64) && next_xmm < 8 { next_xmm += 1; }
+                        s.params.push(AbiParam::new(ir_val_type(t)));
+                        if matches!(t, ir::IrType::I64 | ir::IrType::U64 | ir::IrType::Boolean | ir::IrType::Pointer) && next_gpr < 6 { next_gpr += 1; }
+                        if matches!(t, ir::IrType::Number | ir::IrType::F32 | ir::IrType::F64) && next_xmm < 8 { next_xmm += 1; }
                         abi.params.push(ExternParamAbi::Scalar);
-                        let t = ir::ty_to_ir(*p);
-                        self.extern_param_types.entry(name.clone()).or_default().push(t);
                     }
                 }
             }
@@ -461,7 +556,7 @@ impl Compiler {
             for def in defs {
                 let mut s = Signature::new(self.m.isa().default_call_conv());
                 s.params.push(AbiParam::new(types::I64));
-                s.returns.push(AbiParam::new(types::I64));
+                s.returns.push(AbiParam::new(types::F64));
                 let id = self.m.declare_function(&def.name, Linkage::Local, &s).map_err(|e| e.to_string())?;
                 self.closures.insert(def.name.clone(), id);
             }
@@ -481,6 +576,7 @@ impl Compiler {
             }
         }
         for f in fs { self.one(f)?; }
+        self.define_process_main()?;
         if global_init_id.is_some() {
             let init_body: Vec<Stmt> = globals.iter().map(|g| Stmt::Assign(g.name.clone(), g.init.clone())).collect();
             let init_fun = Fun { name: crate::GLOBAL_INIT_FN.to_string(), params: vec![], param_types: vec![], return_type: ir::IrType::Void, body: init_body, type_param: None };
@@ -490,8 +586,108 @@ impl Compiler {
         for def in &all_closures { self.one_closure(def)?; }
         Ok(())
     }
-    fn one_closure(&mut self, def: &ClosureDef) -> Result<(), String> { self.current_func = def.name.clone(); self.returns.insert(def.name.clone(), ir::IrType::Number); let id = self.closures[&def.name]; let mut fun = Function::new(); let mut sig = Signature::new(self.m.isa().default_call_conv()); sig.params.push(AbiParam::new(types::I64)); sig.returns.push(AbiParam::new(types::I64)); fun.signature = sig; let mut cx = FunctionBuilderContext::new(); let mut b = FunctionBuilder::new(&mut fun, &mut cx); let entry = b.create_block(); b.append_block_params_for_function_params(entry); b.switch_to_block(entry); self.active_kinds.clear(); self.active_cells.clear(); self.cell_vars.clear(); self.captured_mutables.clear(); self.borrowed_vars.clear(); self.deferred.clear(); collect_defers(&def.body, &mut self.deferred); let env = b.block_params(entry)[0]; let mut vars = HashMap::new(); for (slot, capture) in def.captures.iter().enumerate() { let v = b.declare_var(types::I64); let slot_value = b.ins().iconst(types::I64, slot as i64); let getter = self.m.declare_func_in_func(self.env_get, b.func); let call = b.ins().call(getter, &[env, slot_value]); let raw = b.func.dfg.inst_results(call)[0]; let value = if capture.mutable { let cell_var = b.declare_var(types::I64); b.def_var(cell_var, raw); self.cell_vars.insert(capture.name.clone(), cell_var); let cell_getter = self.m.declare_func_in_func(self.cell_get, b.func); let cell_call = b.ins().call(cell_getter, &[raw]); b.func.dfg.inst_results(cell_call)[0] } else { raw }; b.def_var(v, value); vars.insert(capture.name.clone(), v); self.active_kinds.insert(capture.name.clone(), capture.ty); if !capture.mutable { self.borrowed_vars.insert(capture.name.clone()); } } let terminated = self.stmts(&mut b, &def.body, &mut vars)?; if !terminated { self.emit_defers(&mut b, &mut vars)?; self.emit_local_cleanup(&mut b, &vars, None); let z = b.ins().iconst(types::I64, 0); b.ins().return_(&[z]); } b.seal_all_blocks(); b.finalize(); let mut ctx = cranelift_codegen::Context::for_function(fun); self.m.define_function(id, &mut ctx).map_err(|e| format!("{e:?}"))?; Ok(()) }
-    fn one(&mut self, f: &Fun) -> Result<(), String> { self.current_func = f.name.clone(); let id = self.funcs[&f.name]; let mut fun = Function::new(); let mut sig = Signature::new(self.m.isa().default_call_conv()); sig.params = f.param_types.iter().map(|t| AbiParam::new(ir_val_type(*t))).collect(); sig.returns.push(AbiParam::new(ir_val_type(f.return_type))); fun.signature = sig; let mut cx = FunctionBuilderContext::new(); let mut b = FunctionBuilder::new(&mut fun, &mut cx); let entry = b.create_block(); b.append_block_params_for_function_params(entry); b.switch_to_block(entry); self.active_kinds.clear(); self.active_cells.clear(); self.cell_vars.clear(); self.borrowed_vars.clear(); self.captured_mutables = self.closure_defs.get(&f.name).into_iter().flatten().flat_map(|def| def.captures.iter()).filter(|capture| capture.mutable).map(|capture| capture.name.clone()).collect(); let this_borrowed = self.class_defs.values().any(|c| c.constructor_name == f.name || c.method_names.iter().any(|m| m == &f.name)); self.deferred.clear(); collect_defers(&f.body, &mut self.deferred); let mut vars = HashMap::new(); for (i, n) in f.params.iter().enumerate() { let t = f.param_types.get(i).copied().unwrap_or(ir::IrType::Any); let v = b.declare_var(ir_val_type(t)); b.def_var(v, b.block_params(entry)[i]); vars.insert(n.clone(), v); self.active_kinds.insert(n.clone(), t); if this_borrowed && i == 0 { self.borrowed_vars.insert(n.clone()); } if self.captured_mutables.contains(n) { let initial = b.use_var(v); if this_borrowed && i == 0 && needs_rc(t) { self.emit_rc_inc(&mut b, initial); } let owns_rc = b.ins().iconst(types::I64, i64::from(needs_rc(t))); let callee = self.m.declare_func_in_func(self.cell_new, b.func); let call = b.ins().call(callee, &[initial, owns_rc]); let cell_var = b.declare_var(types::I64); b.def_var(cell_var, b.func.dfg.inst_results(call)[0]); self.cell_vars.insert(n.clone(), cell_var); self.active_cells.insert(n.clone()); } } let terminated = self.stmts(&mut b, &f.body, &mut vars)?; if !terminated { self.emit_defers(&mut b, &mut vars)?; self.emit_local_cleanup(&mut b, &vars, None); let z = match f.return_type { ir::IrType::F64 => b.ins().f64const(0.0), ir::IrType::F32 => b.ins().f32const(0.0), _ => b.ins().iconst(types::I64, 0) }; b.ins().return_(&[z]); } b.seal_all_blocks(); b.finalize(); let mut ctx = cranelift_codegen::Context::for_function(fun); self.m.define_function(id, &mut ctx).map_err(|e| format!("{e:?}"))?; Ok(()) }
+    fn one_closure(&mut self, def: &ClosureDef) -> Result<(), String> {
+        self.current_func = def.name.clone();
+        self.returns.insert(def.name.clone(), ir::IrType::Number);
+        let id = self.closures[&def.name];
+        let mut fun = Function::new();
+        let mut sig = Signature::new(self.m.isa().default_call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::F64));
+        fun.signature = sig;
+        let mut cx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut fun, &mut cx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        self.active_kinds.clear(); self.active_cells.clear(); self.cell_vars.clear();
+        self.captured_mutables.clear(); self.borrowed_vars.clear(); self.deferred.clear();
+        collect_defers(&def.body, &mut self.deferred);
+        let env = b.block_params(entry)[0];
+        let mut vars = HashMap::new();
+        for (slot, capture) in def.captures.iter().enumerate() {
+            let v = b.declare_var(ir_val_type(capture.ty));
+            let slot_value = b.ins().iconst(types::I64, slot as i64);
+            let getter = self.m.declare_func_in_func(self.env_get, b.func);
+            let call = b.ins().call(getter, &[env, slot_value]);
+            let raw = b.func.dfg.inst_results(call)[0];
+            let stored = if capture.mutable {
+                let cell_var = b.declare_var(types::I64);
+                b.def_var(cell_var, raw);
+                self.cell_vars.insert(capture.name.clone(), cell_var);
+                let cell_getter = self.m.declare_func_in_func(self.cell_get, b.func);
+                let cell_call = b.ins().call(cell_getter, &[raw]);
+                b.func.dfg.inst_results(cell_call)[0]
+            } else { raw };
+            let value = if is_float(capture.ty) { b.ins().bitcast(types::F64, MemFlags::new(), stored) } else { stored };
+            b.def_var(v, value);
+            vars.insert(capture.name.clone(), v);
+            self.active_kinds.insert(capture.name.clone(), capture.ty);
+            if !capture.mutable { self.borrowed_vars.insert(capture.name.clone()); }
+        }
+        let terminated = self.stmts(&mut b, &def.body, &mut vars)?;
+        if !terminated {
+            self.emit_defers(&mut b, &mut vars)?;
+            self.emit_local_cleanup(&mut b, &vars, None);
+            let zero = b.ins().f64const(0.0);
+            b.ins().return_(&[zero]);
+        }
+        b.seal_all_blocks(); b.finalize();
+        let mut ctx = cranelift_codegen::Context::for_function(fun);
+        self.m.define_function(id, &mut ctx).map_err(|e| format!("{e:?}\n{}", ctx.func.display()))?;
+        Ok(())
+    }
+    fn one(&mut self, f: &Fun) -> Result<(), String> {
+        self.current_func = f.name.clone();
+        let id = self.funcs[&f.name];
+        let mut fun = Function::new();
+        let mut sig = Signature::new(self.m.isa().default_call_conv());
+        sig.params = f.param_types.iter().map(|t| AbiParam::new(ir_val_type(*t))).collect();
+        sig.returns.push(AbiParam::new(ir_val_type(f.return_type)));
+        fun.signature = sig;
+        let mut cx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut fun, &mut cx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        self.active_kinds.clear(); self.active_cells.clear(); self.cell_vars.clear(); self.borrowed_vars.clear();
+        self.captured_mutables = self.closure_defs.get(&f.name).into_iter().flatten().flat_map(|def| def.captures.iter()).filter(|capture| capture.mutable).map(|capture| capture.name.clone()).collect();
+        let this_borrowed = self.class_defs.values().any(|c| c.constructor_name == f.name || c.method_names.iter().any(|m| m == &f.name));
+        self.deferred.clear(); collect_defers(&f.body, &mut self.deferred);
+        let mut vars = HashMap::new();
+        for (i, n) in f.params.iter().enumerate() {
+            let t = f.param_types.get(i).copied().unwrap_or(ir::IrType::Any);
+            let v = b.declare_var(ir_val_type(t));
+            b.def_var(v, b.block_params(entry)[i]);
+            vars.insert(n.clone(), v); self.active_kinds.insert(n.clone(), t);
+            if this_borrowed && i == 0 { self.borrowed_vars.insert(n.clone()); }
+            if self.captured_mutables.contains(n) {
+                let initial = b.use_var(v);
+                let stored = if is_float(t) { b.ins().bitcast(types::I64, MemFlags::new(), initial) } else { initial };
+                if this_borrowed && i == 0 && needs_rc(t) { self.emit_rc_inc(&mut b, stored); }
+                let owns_rc = b.ins().iconst(types::I64, i64::from(needs_rc(t)));
+                let callee = self.m.declare_func_in_func(self.cell_new, b.func);
+                let call = b.ins().call(callee, &[stored, owns_rc]);
+                let cell_var = b.declare_var(types::I64);
+                b.def_var(cell_var, b.func.dfg.inst_results(call)[0]);
+                self.cell_vars.insert(n.clone(), cell_var); self.active_cells.insert(n.clone());
+            }
+        }
+        let terminated = self.stmts(&mut b, &f.body, &mut vars)?;
+        if !terminated {
+            self.emit_defers(&mut b, &mut vars)?; self.emit_local_cleanup(&mut b, &vars, None);
+            let zero = match f.return_type {
+                ir::IrType::Number | ir::IrType::F64 => b.ins().f64const(0.0),
+                ir::IrType::F32 => b.ins().f32const(0.0),
+                _ => b.ins().iconst(types::I64, 0),
+            };
+            b.ins().return_(&[zero]);
+        }
+        b.seal_all_blocks(); b.finalize();
+        let mut ctx = cranelift_codegen::Context::for_function(fun);
+        self.m.define_function(id, &mut ctx).map_err(|e| format!("{e:?}\n{}", ctx.func.display()))?;
+        Ok(())
+    }
     fn emit_defers(&mut self, b: &mut FunctionBuilder, vars: &mut HashMap<String, Variable>) -> Result<(), String> { let defers = self.deferred.clone(); for body in defers.iter().rev() { self.stmts(b, body, vars)?; } Ok(()) }
     fn emit_rc_inc(&mut self, b: &mut FunctionBuilder, ptr: Value) {
         let callee = self.m.declare_func_in_func(self.rc_inc, b.func);
@@ -567,9 +763,8 @@ impl Compiler {
     fn stmt(&mut self, b: &mut FunctionBuilder, s: &Stmt, vars: &mut HashMap<String, Variable>) -> Result<bool, String> { match s {
         Stmt::Let(n, annotation, e) => {
             let kind = annotation.unwrap_or_else(|| self.expr_kind(e));
-            let raw = self.emit(b, e, vars)?;
-            let mut value = self.emit_owned(b, e, raw, kind);
-            value = coerce(b, value, self.expr_kind(e), kind);
+            let raw = self.emit_as(b, e, vars, kind)?;
+            let value = self.emit_owned(b, e, raw, kind);
             // A `let` executed again in a loop iteration replaces the previous
             // binding, so release the old value first (unless a capture cell
             // owns it; the cell's own store releases its previous value).
@@ -591,9 +786,10 @@ impl Compiler {
             vars.insert(n.clone(), var);
             self.active_kinds.insert(n.clone(), kind);
             if self.captured_mutables.contains(n) {
+                let stored_value = if is_float(kind) { b.ins().bitcast(types::I64, MemFlags::new(), value) } else { value };
                 let owns_rc = b.ins().iconst(types::I64, i64::from(needs_rc(kind)));
                 let callee = self.m.declare_func_in_func(self.cell_new, b.func);
-                let call = b.ins().call(callee, &[value, owns_rc]);
+                let call = b.ins().call(callee, &[stored_value, owns_rc]);
                 let cell_var = b.declare_var(types::I64);
                 b.def_var(cell_var, b.func.dfg.inst_results(call)[0]);
                 self.cell_vars.insert(n.clone(), cell_var);
@@ -603,9 +799,8 @@ impl Compiler {
         }
         Stmt::Assign(n, e) => {
             let kind = self.globals.get(n).map(|slot| slot.ty).or_else(|| self.active_kinds.get(n).copied()).unwrap_or(ir::IrType::Number);
-            let raw = self.emit(b, e, vars)?;
-            let mut value = self.emit_owned(b, e, raw, kind);
-            value = coerce(b, value, self.expr_kind(e), kind);
+            let raw = self.emit_as(b, e, vars, kind)?;
+            let value = self.emit_owned(b, e, raw, kind);
             if let Some(slot) = self.globals.get(n) {
                 let data = self.m.declare_data_in_func(slot.data_id, b.func);
                 let addr = b.ins().symbol_value(types::I64, data);
@@ -625,14 +820,14 @@ impl Compiler {
                 if let Some(&cell_var) = self.cell_vars.get(n) {
                     let cell_ptr = b.use_var(cell_var);
                     let callee = self.m.declare_func_in_func(self.cell_set, b.func);
-                    b.ins().call(callee, &[cell_ptr, value]);
+                    let stored_value = if is_float(kind) { b.ins().bitcast(types::I64, MemFlags::new(), value) } else { value };
+                    b.ins().call(callee, &[cell_ptr, stored_value]);
                 }
             }
             Ok(false)
         }
         Stmt::FieldAssign(obj, field, e) => {
             let obj_val = self.emit(b, obj, vars)?;
-            let value = self.emit(b, e, vars)?;
             let cls_name = match obj.as_ref() {
                 Expr::Var(n) => {
                     self.active_kinds.get(n).and_then(|k| match k { ir::IrType::Class(c) => Some(*c), _ => None })
@@ -642,8 +837,8 @@ impl Compiler {
             let cls = self.class_defs.get(cls_name).ok_or_else(|| format!("unknown class {cls_name}"))?;
             let (field_idx, (_, field_ty)) = cls.fields.iter().enumerate().find(|(_, (n, _))| n == field).ok_or_else(|| format!("unknown field {field}"))?;
             let field_ty = *field_ty;
-            let mut value = self.emit_owned(b, e, value, field_ty);
-            value = coerce(b, value, self.expr_kind(e), field_ty);
+            let value = self.emit_as(b, e, vars, field_ty)?;
+            let value = self.emit_owned(b, e, value, field_ty);
             let offset = b.ins().iconst(types::I64, self.class_offsets.get(cls_name).and_then(|o| o.get(field_idx)).copied().unwrap_or(field_idx * 8) as i64);
             let ptr = b.ins().iadd(obj_val, offset);
             if needs_rc(field_ty) {
@@ -653,12 +848,32 @@ impl Compiler {
             b.ins().store(MemFlags::new(), value, ptr, 0);
             Ok(false)
         }
-        Stmt::IndexAssign(a, i, e) => { let array = self.emit(b, a, vars)?; let index = self.emit(b, i, vars)?; let value = self.emit(b, e, vars)?; let elem_kind = array_elem_kind(self.expr_kind(a)); let value = coerce(b, value, self.expr_kind(e), elem_kind); match elem_kind { ir::IrType::F32 => { let lo = b.ins().bitcast(types::I32, MemFlags::new(), value); let wide = b.ins().uextend(types::I64, lo); let callee = self.m.declare_func_in_func(self.array_set_f32, b.func); b.ins().call(callee, &[array, index, wide]); }, ir::IrType::F64 => { let wide = b.ins().bitcast(types::I64, MemFlags::new(), value); let callee = self.m.declare_func_in_func(self.array_set, b.func); b.ins().call(callee, &[array, index, wide]); }, _ => { let callee = self.m.declare_func_in_func(self.array_set, b.func); b.ins().call(callee, &[array, index, value]); } } Ok(false) }
+        Stmt::IndexAssign(a, i, e) => {
+            let array = self.emit(b, a, vars)?;
+            let index = self.emit(b, i, vars)?;
+            let index = coerce(b, index, self.expr_kind(i), ir::IrType::I64);
+            let value = self.emit(b, e, vars)?;
+            let elem_kind = array_elem_kind(self.expr_kind(a));
+            let value = coerce(b, value, self.expr_kind(e), elem_kind);
+            match elem_kind {
+                ir::IrType::F32 => { let lo = b.ins().bitcast(types::I32, MemFlags::new(), value); let wide = b.ins().uextend(types::I64, lo); let callee = self.m.declare_func_in_func(self.array_set_f32, b.func); b.ins().call(callee, &[array, index, wide]); }
+                ir::IrType::Number | ir::IrType::F64 => { let wide = b.ins().bitcast(types::I64, MemFlags::new(), value); let callee = self.m.declare_func_in_func(self.array_set, b.func); b.ins().call(callee, &[array, index, wide]); }
+                _ => { let callee = self.m.declare_func_in_func(self.array_set, b.func); b.ins().call(callee, &[array, index, value]); }
+            }
+            if elem_kind == ir::IrType::String && !expr_is_borrowed(e) { self.emit_release(b, elem_kind, value); }
+            Ok(false)
+        }
         Stmt::Return(e) => {
             let expected = self.returns.get(&self.current_func).copied().unwrap_or(ir::IrType::Void);
-            let raw = self.emit(b, e, vars)?;
-            let mut value = self.emit_owned(b, e, raw, expected);
-            value = coerce(b, value, self.expr_kind(e), expected);
+            if expected == ir::IrType::Void {
+                self.emit_defers(b, vars)?;
+                self.emit_local_cleanup(b, vars, None);
+                let zero = b.ins().iconst(types::I64, 0);
+                b.ins().return_(&[zero]);
+                return Ok(true);
+            }
+            let raw = self.emit_as(b, e, vars, expected)?;
+            let value = self.emit_owned(b, e, raw, expected);
             self.emit_defers(b, vars)?;
             self.emit_local_cleanup(b, vars, None);
             b.ins().return_(&[value]);
@@ -693,7 +908,7 @@ impl Compiler {
             // index/temporary names are unique per loop so nested loops do not
             // alias each other's state.
             let kind = self.expr_kind(iter);
-            if !matches!(kind, ir::IrType::NumberArray | ir::IrType::Float32Array | ir::IrType::Float64Array | ir::IrType::String) {
+            if !matches!(kind, ir::IrType::NumberArray | ir::IrType::StringArray | ir::IrType::Float32Array | ir::IrType::Float64Array | ir::IrType::String) {
                 return Err(format!("cannot iterate over a value of type {kind:?}; only number[], f32[], f64[], and string are iterable"));
             }
             let loop_id = self.temp_index;
@@ -708,7 +923,7 @@ impl Compiler {
             let init = Stmt::Let(i_var.clone(), Some(ir::IrType::Number), Expr::Num(0));
             let update = Stmt::Assign(i_var.clone(), step1);
             let (cond, elem) = match kind {
-                ir::IrType::NumberArray | ir::IrType::Float32Array | ir::IrType::Float64Array => {
+                ir::IrType::NumberArray | ir::IrType::StringArray | ir::IrType::Float32Array | ir::IrType::Float64Array => {
                     let len = Expr::FieldAccess(Box::new(first.clone()), "length".to_string());
                     let cond = Expr::Bin(Box::new(i_ref.clone()), "<".to_string(), Box::new(len));
                     let elem = Expr::Index(Box::new(first), Box::new(i_ref));
@@ -721,20 +936,18 @@ impl Compiler {
                     (cond, elem)
                 }
             };
-            let binder_ty = match kind { ir::IrType::NumberArray => Some(ir::IrType::Number), ir::IrType::Float32Array => Some(ir::IrType::F32), ir::IrType::Float64Array => Some(ir::IrType::F64), _ => Some(ir::IrType::String) };
+            let binder_ty = match kind { ir::IrType::NumberArray => Some(ir::IrType::Number), ir::IrType::StringArray => Some(ir::IrType::String), ir::IrType::Float32Array => Some(ir::IrType::F32), ir::IrType::Float64Array => Some(ir::IrType::F64), _ => Some(ir::IrType::String) };
             let mut wrapped = vec![Stmt::Let(binder.clone(), binder_ty, elem)];
             wrapped.extend(body.iter().cloned());
             let desugared = Stmt::For(Box::new(init), cond, Box::new(update), wrapped);
             self.stmt(b, &desugared, vars)
         }
     } }
-    fn expr_kind(&self, e: &Expr) -> ir::IrType { match e { Expr::Num(_) => ir::IrType::Number, Expr::FNum(_) => ir::IrType::F64, Expr::Bool(_) => ir::IrType::Boolean, Expr::Str(_) => ir::IrType::String, Expr::Array(_) => ir::IrType::NumberArray, Expr::Closure(_) => ir::IrType::ClosureNumber, Expr::Index(a, _) => array_elem_kind(self.expr_kind(a)), Expr::New(name, _) => if name == "Array" { ir::IrType::NumberArray } else { ir::IrType::Class(leak_str(name)) }, Expr::ObjectLiteral(name, _) => ir::IrType::Class(leak_str(name)), Expr::FieldAccess(obj, field) => {
-            if let Expr::Var(n) = obj.as_ref() {
-                if let Some(ir::IrType::Class(cls_name)) = self.active_kinds.get(n) {
-                    if let Some(cls) = self.class_defs.get(*cls_name) {
-                        if let Some((_, fty)) = cls.fields.iter().find(|(fname, _)| fname == field) {
-                            return *fty;
-                        }
+    fn expr_kind(&self, e: &Expr) -> ir::IrType { match e { Expr::Num(_) | Expr::UNum(_) => ir::IrType::Number, Expr::FNum(_) => ir::IrType::F64, Expr::Bool(_) => ir::IrType::Boolean, Expr::Str(_) => ir::IrType::String, Expr::Array(elems) => if !elems.is_empty() && elems.iter().all(|element| self.expr_kind(element) == ir::IrType::String) { ir::IrType::StringArray } else { ir::IrType::NumberArray }, Expr::Closure(_) => ir::IrType::ClosureNumber, Expr::Index(a, _) => array_elem_kind(self.expr_kind(a)), Expr::New(name, _) => if name == "Array<string>" { ir::IrType::StringArray } else if name == "Array" || name.starts_with("Array<") { ir::IrType::NumberArray } else { ir::IrType::Class(leak_str(name)) }, Expr::ObjectLiteral(name, _) => ir::IrType::Class(leak_str(name)), Expr::FieldAccess(obj, field) => {
+            if let ir::IrType::Class(cls_name) = self.expr_kind(obj) {
+                if let Some(cls) = self.class_defs.get(cls_name) {
+                    if let Some((_, fty)) = cls.fields.iter().find(|(fname, _)| fname == field) {
+                        return *fty;
                     }
                 }
             }
@@ -840,9 +1053,8 @@ impl Compiler {
         for (i, e) in args.iter().enumerate() {
             match abi.params[i] {
                 ExternParamAbi::Scalar => {
-                    let x = self.emit(b, e, vars)?;
                     let dst = self.extern_param_types.get(name).and_then(|pts| pts.get(i)).copied().unwrap_or(ir::IrType::Number);
-                    xs.push(coerce(b, x, self.expr_kind(e), dst));
+                    xs.push(self.emit_as(b, e, vars, dst)?);
                 }
                 ExternParamAbi::StructRegs(ref lanes) => {
                     let ptr = self.emit(b, e, vars)?;
@@ -886,12 +1098,31 @@ impl Compiler {
         }
     }
     fn emit(&mut self, b: &mut FunctionBuilder, e: &Expr, vars: &HashMap<String, Variable>) -> Result<Value, String> { match e {
-        Expr::Num(x) => Ok(b.ins().iconst(types::I64, *x)), Expr::FNum(x) => Ok(b.ins().f64const(*x)), Expr::Bool(x) => Ok(b.ins().iconst(types::I64, i64::from(*x))), Expr::Array(elems) => { let callee_new = self.m.declare_func_in_func(self.array_new, b.func); let n = b.ins().iconst(types::I64, elems.len() as i64); let call = b.ins().call(callee_new, &[n]); let arr = b.func.dfg.inst_results(call)[0]; let callee_set = self.m.declare_func_in_func(self.array_set, b.func); for (i, e) in elems.iter().enumerate() { let val = self.emit(b, e, vars)?; let idx = b.ins().iconst(types::I64, i as i64); b.ins().call(callee_set, &[arr, idx, val]); } Ok(arr) }, Expr::Index(a, i) => { let array = self.emit(b, a, vars)?; let index = self.emit(b, i, vars)?; let elem_kind = array_elem_kind(self.expr_kind(a)); let callee_id = if elem_kind == ir::IrType::F32 { self.array_get_f32 } else { self.array_get }; let callee = self.m.declare_func_in_func(callee_id, b.func); let call = b.ins().call(callee, &[array, index]); let raw = b.func.dfg.inst_results(call)[0]; let out = match elem_kind { ir::IrType::F32 => { let lo = b.ins().ireduce(types::I32, raw); b.ins().bitcast(types::F32, MemFlags::new(), lo) }, ir::IrType::F64 => b.ins().bitcast(types::F64, MemFlags::new(), raw), _ => raw }; let base_kind = self.expr_kind(a); if !expr_is_borrowed(a) && needs_rc(base_kind) { if needs_rc(elem_kind) { self.emit_rc_inc(b, out); } self.emit_release(b, base_kind, array); } Ok(out) }, Expr::Var(n) => { if let Some(slot) = self.globals.get(n) { let gv = self.m.declare_data_in_func(slot.data_id, b.func); let addr = b.ins().symbol_value(types::I64, gv); Ok(b.ins().load(ir_val_type(slot.ty), MemFlags::new(), addr, 0)) } else { Ok(b.use_var(*vars.get(n).ok_or_else(|| format!("unknown variable {n}"))?)) } },
+        Expr::Num(x) => Ok(b.ins().f64const(*x as f64)), Expr::UNum(x) => Ok(b.ins().f64const(*x as f64)), Expr::FNum(x) => Ok(b.ins().f64const(*x)), Expr::Bool(x) => Ok(b.ins().iconst(types::I64, i64::from(*x))), Expr::Array(elems) => {
+            let string_array = !elems.is_empty() && elems.iter().all(|e| self.expr_kind(e) == ir::IrType::String);
+            let array_id = if string_array { self.import("nexa_string_array_new", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])? } else { self.array_new };
+            let callee_new = self.m.declare_func_in_func(array_id, b.func);
+            let n = b.ins().iconst(types::I64, elems.len() as i64);
+            let call = b.ins().call(callee_new, &[n]);
+            let arr = b.func.dfg.inst_results(call)[0];
+            let callee_set = self.m.declare_func_in_func(self.array_set, b.func);
+            for (i, e) in elems.iter().enumerate() {
+                let val = self.emit(b, e, vars)?;
+                let val = b.ins().bitcast(types::I64, MemFlags::new(), val);
+                let idx = b.ins().iconst(types::I64, i as i64);
+                b.ins().call(callee_set, &[arr, idx, val]);
+                if string_array && !expr_is_borrowed(e) { self.emit_release(b, ir::IrType::String, val); }
+            }
+            Ok(arr)
+        }, Expr::Index(a, i) => { let array = self.emit(b, a, vars)?; let index = self.emit(b, i, vars)?; let index = coerce(b, index, self.expr_kind(i), ir::IrType::I64); let elem_kind = array_elem_kind(self.expr_kind(a)); let callee_id = if elem_kind == ir::IrType::F32 { self.array_get_f32 } else { self.array_get }; let callee = self.m.declare_func_in_func(callee_id, b.func); let call = b.ins().call(callee, &[array, index]); let raw = b.func.dfg.inst_results(call)[0]; let out = match elem_kind { ir::IrType::F32 => { let lo = b.ins().ireduce(types::I32, raw); b.ins().bitcast(types::F32, MemFlags::new(), lo) }, ir::IrType::Number | ir::IrType::F64 => b.ins().bitcast(types::F64, MemFlags::new(), raw), _ => raw }; let base_kind = self.expr_kind(a); if !expr_is_borrowed(a) && needs_rc(base_kind) { if needs_rc(elem_kind) { self.emit_rc_inc(b, out); } self.emit_release(b, base_kind, array); } Ok(out) }, Expr::Var(n) => { if let Some(slot) = self.globals.get(n) { let gv = self.m.declare_data_in_func(slot.data_id, b.func); let addr = b.ins().symbol_value(types::I64, gv); Ok(b.ins().load(ir_val_type(slot.ty), MemFlags::new(), addr, 0)) } else { Ok(b.use_var(*vars.get(n).ok_or_else(|| format!("unknown variable {n}"))?)) } },
         Expr::New(class_name, args) => {
-            if class_name == "Array" {
+            if class_name == "Array" || class_name.starts_with("Array<") {
                 if args.len() != 1 { return Err("new Array<T>(n) requires exactly one size argument".into()); }
                 let n = self.emit(b, &args[0], vars)?;
-                let callee = self.m.declare_func_in_func(self.array_new, b.func);
+                let n = coerce(b, n, self.expr_kind(&args[0]), ir::IrType::I64);
+                let string_array = class_name == "Array<string>";
+                let array_id = if string_array { self.import("nexa_string_array_new", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])? } else { self.array_new };
+                let callee = self.m.declare_func_in_func(array_id, b.func);
                 let call = b.ins().call(callee, &[n]);
                 return Ok(b.func.dfg.inst_results(call)[0]);
             }
@@ -903,9 +1134,8 @@ impl Compiler {
             let mut ctor_args = vec![ptr];
             let ctor_params = self.param_types.get(&ctor_name).cloned().unwrap_or_default();
             for (i, a) in args.iter().enumerate() {
-                let x = self.emit(b, a, vars)?;
                 let exp = ctor_params.get(i + 1).copied().unwrap_or(ir::IrType::Number);
-                let x = coerce(b, x, self.expr_kind(a), exp);
+                let x = self.emit_as(b, a, vars, exp)?;
                 ctor_args.push(self.emit_owned(b, a, x, exp));
             }
             b.ins().call(ctor_ref, &ctor_args);
@@ -927,21 +1157,19 @@ impl Compiler {
         }
         Expr::FieldAccess(obj, field) => {
             let obj_val = self.emit(b, obj, vars)?;
-            let obj_kind = match obj.as_ref() {
-                Expr::Var(n) => self.active_kinds.get(n).copied(),
-                _ => None,
-            };
-            if field == "length" && (matches!(obj_kind, Some(ir::IrType::NumberArray) | Some(ir::IrType::Float32Array) | Some(ir::IrType::Float64Array)) || obj_kind.is_none()) {
+            let obj_kind = Some(self.expr_kind(obj));
+            if field == "length" && (matches!(obj_kind, Some(ir::IrType::NumberArray) | Some(ir::IrType::StringArray) | Some(ir::IrType::Float32Array) | Some(ir::IrType::Float64Array)) || obj_kind.is_none()) {
                 /* arr.length: the array pointer addresses the fixed length
                    header in its first slot; elements start one slot later. */
-                let out = b.ins().load(types::I64, MemFlags::new(), obj_val, 0);
+                let raw = b.ins().load(types::I64, MemFlags::new(), obj_val, 0);
+                let out = b.ins().fcvt_from_sint(types::F64, raw);
                 let base_kind = self.expr_kind(obj);
                 if !expr_is_borrowed(obj) && needs_rc(base_kind) {
                     self.emit_release(b, base_kind, obj_val);
                 }
                 return Ok(out);
             }
-            let cls_name = obj_kind.and_then(|k| match k { ir::IrType::Class(c) => Some(c), _ => None }).ok_or_else(|| "field access on non-class object".to_string())?;
+            let cls_name = obj_kind.and_then(|k| match k { ir::IrType::Class(c) => Some(c), _ => None }).ok_or_else(|| format!("field access `{field}` on non-class object of type {obj_kind:?}"))?;
             let cls = self.class_defs.get(cls_name).ok_or_else(|| format!("unknown class {cls_name}"))?;
             let (field_idx, (_, field_ty)) = cls.fields.iter().enumerate().find(|(_, (n, _))| n == field).ok_or_else(|| format!("unknown field {field}"))?;
             let field_ty = *field_ty;
@@ -968,9 +1196,8 @@ impl Compiler {
             let mut xs = vec![obj_val];
             let params = self.param_types.get(&method_name).cloned().unwrap_or_default();
             for (i, a) in args.iter().enumerate() {
-                let x = self.emit(b, a, vars)?;
                 let exp = params.get(i + 1).copied().unwrap_or(ir::IrType::Number);
-                let x = coerce(b, x, self.expr_kind(a), exp);
+                let x = self.emit_as(b, a, vars, exp)?;
                 xs.push(self.emit_owned(b, a, x, exp));
             }
             let callee = self.m.declare_func_in_func(id, b.func);
@@ -978,9 +1205,9 @@ impl Compiler {
             Ok(b.func.dfg.inst_results(call)[0])
         }
         Expr::Unary(op, x) => { let v = self.emit(b, x, vars)?; if *op == '-' { if is_float(self.expr_kind(x)) { Ok(b.ins().fneg(v)) } else { Ok(b.ins().ineg(v)) } } else { Ok(b.ins().icmp_imm(IntCC::Equal, v, 0)) } }
-        Expr::Bin(a, op, c) => { let ta = self.expr_kind(a); let tc = self.expr_kind(c); let string_add = op == "+" && ta == ir::IrType::String && tc == ir::IrType::String; let string_cmp = (op == "==" || op == "!=") && ta == ir::IrType::String && tc == ir::IrType::String; let x = self.emit(b, a, vars)?; let y = self.emit(b, c, vars)?; let mut operand_temps: Vec<(Value, ir::IrType)> = Vec::new(); if !expr_is_borrowed(a) && needs_rc(ta) { operand_temps.push((x, ta)); } if !expr_is_borrowed(c) && needs_rc(tc) { operand_temps.push((y, tc)); } if string_add { let callee = self.m.declare_func_in_func(self.concat_str, b.func); let call = b.ins().call(callee, &[x, y]); let out = b.func.dfg.inst_results(call)[0]; self.release_temps(b, &operand_temps); return Ok(out); } if string_cmp { /* String == / != must compare CONTENT (length + bytes), not pointer identity. Two strings are equal when their bytes match even if they were built independently (a literal vs. a concat result live at different addresses). nexa_str_eq masks the tag bits, compares lengths, then bytes. */ let callee = self.m.declare_func_in_func(self.str_eq, b.func); let call = b.ins().call(callee, &[x, y]); let eq = b.func.dfg.inst_results(call)[0]; self.release_temps(b, &operand_temps); if op == "==" { return Ok(eq); } let nz = b.ins().icmp_imm(IntCC::Equal, eq, 0); return Ok(b.ins().uextend(types::I64, nz)); } let pk = promote_to(ta, tc); let x = coerce(b, x, ta, pk); let y = coerce(b, y, tc, pk); if is_float(pk) { if op == "%" { return Err("modulo (%) is not supported on float operands".into()); } let float_cmp = |b: &mut FunctionBuilder, cc: FloatCC| { let v = b.ins().fcmp(cc, x, y); b.ins().uextend(types::I64, v) }; let v = match op.as_str() { "+" => b.ins().fadd(x, y), "-" => b.ins().fsub(x, y), "*" => b.ins().fmul(x, y), "/" => b.ins().fdiv(x, y), "==" => float_cmp(b, FloatCC::Equal), "!=" => float_cmp(b, FloatCC::NotEqual), "<" => float_cmp(b, FloatCC::LessThan), "<=" => float_cmp(b, FloatCC::LessThanOrEqual), ">" => float_cmp(b, FloatCC::GreaterThan), ">=" => float_cmp(b, FloatCC::GreaterThanOrEqual), _ => return Err(format!("unknown operator {op} for float operands")) }; self.release_temps(b, &operand_temps); return Ok(v); } let v = match op.as_str() { "+" => b.ins().iadd(x, y), "-" => b.ins().isub(x, y), "*" => b.ins().imul(x, y), "/" => b.ins().sdiv(x, y), "%" => b.ins().srem(x, y), "==" => b.ins().icmp(IntCC::Equal, x, y), "!=" => b.ins().icmp(IntCC::NotEqual, x, y), "<" => b.ins().icmp(IntCC::SignedLessThan, x, y), "<=" => b.ins().icmp(IntCC::SignedLessThanOrEqual, x, y), ">" => b.ins().icmp(IntCC::SignedGreaterThan, x, y), ">=" => b.ins().icmp(IntCC::SignedGreaterThanOrEqual, x, y), "&&" => b.ins().band(x, y), "||" => b.ins().bor(x, y), _ => return Err(format!("unknown operator {op}")) }; let v = if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") { b.ins().uextend(types::I64, v) } else { v }; self.release_temps(b, &operand_temps); Ok(v) }
-        Expr::CallClosure(callee) => { let closure = self.emit(b, callee, vars)?; let callee_id = self.m.declare_func_in_func(self.closure_call, b.func); let call = b.ins().call(callee_id, &[closure]); let result = b.func.dfg.inst_results(call)[0]; if self.expr_is_owned_closure(callee) { self.emit_closure_drop(b, closure); } Ok(result) },
-        Expr::Call(n, a) | Expr::CallGeneric(n, _, a) => { if let Some(op) = stdlib::StdOp::of(n) { self.pending_temps.push(Vec::new()); let result = stdlib::emit_std_call(self, b, op, a, vars); let temps = self.pending_temps.pop().unwrap_or_default(); self.release_temps(b, &temps); result } else if self.active_kinds.get(n) == Some(&ir::IrType::ClosureNumber) { let closure_val = b.use_var(*vars.get(n).ok_or_else(|| format!("unknown closure {n}"))?); let callee = self.m.declare_func_in_func(self.closure_call, b.func); let call = b.ins().call(callee, &[closure_val]); Ok(b.func.dfg.inst_results(call)[0]) } else if let Some(&fid) = self.extern_funcs.get(n) { self.emit_extern_call(b, n, fid, a, vars) } else { let id = *self.funcs.get(n).ok_or_else(|| format!("unknown function {n}"))?; let params = self.param_types.get(n).cloned().unwrap_or_default(); let mut xs = Vec::new(); for (i, a) in a.iter().enumerate() { let x = self.emit(b, a, vars)?; let exp = params.get(i).copied().unwrap_or(ir::IrType::Number); let x = coerce(b, x, self.expr_kind(a), exp); xs.push(self.emit_owned(b, a, x, exp)); } let callee = self.m.declare_func_in_func(id, b.func); let call = b.ins().call(callee, &xs); Ok(b.func.dfg.inst_results(call)[0]) } }
+        Expr::Bin(a, op, c) => { let ta = self.expr_kind(a); let tc = self.expr_kind(c); let string_add = op == "+" && ta == ir::IrType::String && tc == ir::IrType::String; let string_cmp = (op == "==" || op == "!=") && ta == ir::IrType::String && tc == ir::IrType::String; let x = self.emit(b, a, vars)?; let y = self.emit(b, c, vars)?; let mut operand_temps: Vec<(Value, ir::IrType)> = Vec::new(); if !expr_is_borrowed(a) && needs_rc(ta) { operand_temps.push((x, ta)); } if !expr_is_borrowed(c) && needs_rc(tc) { operand_temps.push((y, tc)); } if string_add { let callee = self.m.declare_func_in_func(self.concat_str, b.func); let call = b.ins().call(callee, &[x, y]); let out = b.func.dfg.inst_results(call)[0]; self.release_temps(b, &operand_temps); return Ok(out); } if string_cmp { let callee = self.m.declare_func_in_func(self.str_eq, b.func); let call = b.ins().call(callee, &[x, y]); let eq = b.func.dfg.inst_results(call)[0]; self.release_temps(b, &operand_temps); if op == "==" { return Ok(eq); } let nz = b.ins().icmp_imm(IntCC::Equal, eq, 0); return Ok(b.ins().uextend(types::I64, nz)); } let pk = promote_to(ta, tc); let x = coerce(b, x, ta, pk); let y = coerce(b, y, tc, pk); if is_float(pk) { let float_cmp = |b: &mut FunctionBuilder, cc: FloatCC| { let v = b.ins().fcmp(cc, x, y); b.ins().uextend(types::I64, v) }; let v = match op.as_str() { "+" => b.ins().fadd(x, y), "-" => b.ins().fsub(x, y), "*" => b.ins().fmul(x, y), "/" => b.ins().fdiv(x, y), "%" => { let id = if let Some(id) = self.extern_funcs.get("__nexa_number_remainder") { *id } else { let id = self.import("nexa_number_remainder", vec![AbiParam::new(types::F64), AbiParam::new(types::F64)], vec![AbiParam::new(types::F64)])?; self.extern_funcs.insert("__nexa_number_remainder".into(), id); id }; let callee = self.m.declare_func_in_func(id, b.func); let call = b.ins().call(callee, &[x, y]); b.func.dfg.inst_results(call)[0] }, "==" => float_cmp(b, FloatCC::Equal), "!=" => float_cmp(b, FloatCC::NotEqual), "<" => float_cmp(b, FloatCC::LessThan), "<=" => float_cmp(b, FloatCC::LessThanOrEqual), ">" => float_cmp(b, FloatCC::GreaterThan), ">=" => float_cmp(b, FloatCC::GreaterThanOrEqual), _ => return Err(format!("unknown operator {op} for float operands")) }; self.release_temps(b, &operand_temps); return Ok(v); } let unsigned = pk == ir::IrType::U64; let v = match op.as_str() { "+" => b.ins().iadd(x, y), "-" => b.ins().isub(x, y), "*" => b.ins().imul(x, y), "/" if unsigned => b.ins().udiv(x, y), "/" => b.ins().sdiv(x, y), "%" if unsigned => b.ins().urem(x, y), "%" => b.ins().srem(x, y), "==" => b.ins().icmp(IntCC::Equal, x, y), "!=" => b.ins().icmp(IntCC::NotEqual, x, y), "<" if unsigned => b.ins().icmp(IntCC::UnsignedLessThan, x, y), "<=" if unsigned => b.ins().icmp(IntCC::UnsignedLessThanOrEqual, x, y), ">" if unsigned => b.ins().icmp(IntCC::UnsignedGreaterThan, x, y), ">=" if unsigned => b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, x, y), "<" => b.ins().icmp(IntCC::SignedLessThan, x, y), "<=" => b.ins().icmp(IntCC::SignedLessThanOrEqual, x, y), ">" => b.ins().icmp(IntCC::SignedGreaterThan, x, y), ">=" => b.ins().icmp(IntCC::SignedGreaterThanOrEqual, x, y), "&&" => b.ins().band(x, y), "||" => b.ins().bor(x, y), _ => return Err(format!("unknown operator {op}")) }; let v = if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") { b.ins().uextend(types::I64, v) } else { v }; self.release_temps(b, &operand_temps); Ok(v) }
+        Expr::CallClosure(callee) => { let closure = self.emit(b, callee, vars)?; let callee_id = self.m.declare_func_in_func(self.closure_call, b.func); let call = b.ins().call(callee_id, &[closure]); let raw = b.func.dfg.inst_results(call)[0]; let result = b.ins().bitcast(types::F64, MemFlags::new(), raw); if self.expr_is_owned_closure(callee) { self.emit_closure_drop(b, closure); } Ok(result) },
+        Expr::Call(n, a) | Expr::CallGeneric(n, _, a) => { if let Some(op) = stdlib::StdOp::of(n) { self.pending_temps.push(Vec::new()); let result = stdlib::emit_std_call(self, b, op, a, vars); let temps = self.pending_temps.pop().unwrap_or_default(); self.release_temps(b, &temps); result } else if self.active_kinds.get(n) == Some(&ir::IrType::ClosureNumber) { let closure_val = b.use_var(*vars.get(n).ok_or_else(|| format!("unknown closure {n}"))?); let callee = self.m.declare_func_in_func(self.closure_call, b.func); let call = b.ins().call(callee, &[closure_val]); let raw = b.func.dfg.inst_results(call)[0]; Ok(b.ins().bitcast(types::F64, MemFlags::new(), raw)) } else if let Some(&fid) = self.extern_funcs.get(n) { self.emit_extern_call(b, n, fid, a, vars) } else { let id = *self.funcs.get(n).ok_or_else(|| format!("unknown function {n}"))?; let params = self.param_types.get(n).cloned().unwrap_or_default(); let mut xs = Vec::new(); for (i, a) in a.iter().enumerate() { let exp = params.get(i).copied().unwrap_or(ir::IrType::Number); let x = self.emit_as(b, a, vars, exp)?; xs.push(self.emit_owned(b, a, x, exp)); } let callee = self.m.declare_func_in_func(id, b.func); let call = b.ins().call(callee, &xs); Ok(b.func.dfg.inst_results(call)[0]) } }
         Expr::Str(s) => { let id = if let Some(id) = self.strings.get(s) { *id } else { let id = self.m.declare_data(&format!("str{}", self.strings.len()), Linkage::Local, false, false).map_err(|e| e.to_string())?; let mut d = DataDescription::new(); let mut bytes = Vec::with_capacity(8 + s.len() + 1); bytes.extend_from_slice(&(s.len() as i64).to_ne_bytes()); bytes.extend_from_slice(s); bytes.push(0); d.define(bytes.into_boxed_slice()); self.m.define_data(id, &d).map_err(|e| e.to_string())?; let _ = self.strings.insert(s.clone(), id); id }; let gv = self.m.declare_data_in_func(id, b.func); let p = b.ins().symbol_value(types::I64, gv); let hdr = b.ins().iconst(types::I64, 8); let p = b.ins().iadd(p, hdr); let tag = b.ins().iconst(types::I64, i64::MIN | (1i64 << 62)); Ok(b.ins().bor(p, tag)) }
         Expr::Closure(_) => { let defs = self.closure_defs.get(&self.current_func).ok_or_else(|| format!("no closure definitions for {}", self.current_func))?; let idx = *self.closure_index.entry(self.current_func.clone()).or_insert(0); let def = defs.get(idx).cloned().ok_or_else(|| format!("closure index {} out of range for {}", idx, self.current_func))?; self.closure_index.insert(self.current_func.clone(), idx + 1);
         let mut cell_mask: i64 = 0;
@@ -1007,6 +1234,7 @@ impl Compiler {
             } else {
                 let value = b.use_var(*vars.get(&capture.name).ok_or_else(|| format!("unknown capture `{}`", capture.name))?);
                 let value = self.emit_owned(b, &Expr::Var(capture.name.clone()), value, capture.ty);
+                let value = if is_float(capture.ty) { b.ins().bitcast(types::I64, MemFlags::new(), value) } else { value };
                 let set_callee = self.m.declare_func_in_func(self.env_set, b.func);
                 b.ins().call(set_callee, &[env, slot_val, value]);
             }
@@ -1045,6 +1273,7 @@ impl stdlib::StdEmitter for Compiler {
         match f {
             stdlib::StdFunc::PrintCStr => self.print_str,
             stdlib::StdFunc::PrintI64 => self.print_i64,
+            stdlib::StdFunc::PrintU64 => self.print_u64,
             stdlib::StdFunc::PrintBool => self.print_bool,
             stdlib::StdFunc::PrintF64 => self.print_f64,
             stdlib::StdFunc::PrintF32 => self.print_f32,
@@ -1055,6 +1284,11 @@ impl stdlib::StdEmitter for Compiler {
             stdlib::StdFunc::CharAt => self.char_at,
             stdlib::StdFunc::ProcExec1 => self.proc_exec1,
             stdlib::StdFunc::ProcExec2 => self.proc_exec2,
+            stdlib::StdFunc::ProcArgs => self.funcs["__nexa_runtime_process_args"],
+            stdlib::StdFunc::ProcEnv => self.funcs["__nexa_runtime_process_env"],
+            stdlib::StdFunc::ProcRun => self.funcs["__nexa_runtime_process_run"],
+            stdlib::StdFunc::ProcSpawn => self.funcs["__nexa_runtime_process_spawn"],
+            stdlib::StdFunc::ProcWaitChild => self.funcs["__nexa_runtime_process_wait"],
             stdlib::StdFunc::ProcPipe => self.proc_pipe,
             stdlib::StdFunc::ProcPipeRead => self.proc_pipe_read,
             stdlib::StdFunc::ProcPipeWrite => self.proc_pipe_write,
