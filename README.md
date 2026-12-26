@@ -19,13 +19,34 @@ The compiler emits a native ELF object through Cranelift, compiles the
 embedded Rust runtime to a static library, and links both with GCC. The sample
 program exits with status `42`.
 
+## Benchmark a program
+
+From the repository:
+
+```sh
+tools/nexa-bench benchmark.ts
+tools/nexa-bench examples/arithmetic.ts --runs 10 --output timing.txt
+```
+
+The utility compiles once, then measures wall-clock execution (including
+process startup, excluding compilation). By default it runs five times and
+writes `benchmark_<source-stem>.txt` in the current directory. The report
+includes each run's exit code and time, plus min, median, mean and max.
+Program stdout is discarded and stderr remains visible. Nonzero exits are
+recorded and make the utility exit nonzero. Programs inherit stdin and the
+current working directory.
+
+It requires Python 3 and the Nexa compiler. It looks for `nexa` on PATH,
+then a local release/debug build. Override it with `--compiler /path/to/nexa`
+or the `NEXA` environment variable.
+
 ## TypeScript front end
 
 Nexa uses SWC's `swc_ecma_parser` in TypeScript mode as its syntax front end.
 This gives Nexa a production-grade parser for TypeScript grammar, including
-automatic semicolon insertion, JSX ambiguity handling, and generic-call
-ambiguities. The current migration validates the complete SWC module first;
-the native lowering adapter is still being expanded over the SWC AST subset.
+automatic semicolon insertion and generic-call ambiguities. Nexa checks this
+AST and lowers it directly to the native compiler's HIR. Nexa-specific
+`unsafe` and `defer` markers are preserved by source offsets during parsing.
 
 Nexa now also runs a Rust type-checking pass over that SWC AST before native
 lowering. It checks scalar annotations and inference, function parameters and
@@ -45,24 +66,17 @@ and template-literal type programming.
 The pipeline is:
 
 ```text
-SWC TypeScript AST → Nexa type checking → type erasure → native typed IR → Cranelift
+SWC TypeScript AST → Nexa type checking → native HIR → Cranelift
 ```
 
 Types affect diagnostics and overload/signature decisions, but they do not
 survive into the native runtime unless a feature explicitly needs runtime type
 information.
 
-Nexa now has a small typed SSA-style IR with value IDs, basic blocks,
-concrete `Number`/`Boolean`/`String`/`Any`/`Void` value types, arithmetic,
-calls, prints, returns, and reserved phi nodes. Inspect it while compiling with:
-
-```sh
-NEXA_DUMP_IR=1 cargo run -- examples/typed.ts -o /tmp/nexa-app
-```
-
-The current Cranelift backend still consumes the temporary lowering AST; the
-IR is the migration seam for the next backend step. Control-flow block and phi
-construction are intentionally next.
+There is no separate Nexa SSA IR in the current pipeline. Nexa's lowering AST
+preserves supported constructs and Cranelift consumes it directly. `src/ir.rs`
+contains only the shared type definitions and conversions used by the checker
+and compiler.
 
 ## Current subset
 
@@ -70,8 +84,9 @@ construction are intentionally next.
   inferred local bindings. Ordinary top-level functions may infer a consistent
   return type; parameters, externs, methods, generics, and closures stay
   explicitly annotated.
-- `number`, `boolean`, `string`, `f32`, `f64`, `Pointer`, class/interface, and
-  `number[]`/`f32[]`/`f64[]` types, with the documented native ABI restrictions.
+- IEEE-754 binary64 `number`, exact `i64`/`u64` integers, `boolean`, `string`,
+  `f32`, `f64`, `Pointer`, class/interface, and
+  `number[]`/`string[]`/`f32[]`/`f64[]` types, with the documented native ABI restrictions. String arrays retain their elements and release them when the array is dropped.
 - Integer and floating-point arithmetic, comparisons, booleans, string
   concatenation/equality, conditionals, `while`/`for`, `for...of`, returns,
   early-return reachability checks, and function-scope LIFO `defer`.
@@ -120,7 +135,7 @@ semantics.
 The platform direction is:
 
 ```text
-TypeScript source → Nexa type checker → native typed IR → Cranelift/GCC → Linux executable
+TypeScript source → Nexa type checker → Nexa lowering AST → Cranelift/GCC → Linux executable
 ```
 
 The standard library will be native-focused: filesystem, processes, sockets,
@@ -130,7 +145,7 @@ Browser-only APIs are out of scope.
 ## Parser/checker safety boundary
 
 SWC parsing is completed before any lowering begins, and the checker must
-accept the resulting AST before the temporary lowering parser or Cranelift is
+accept the resulting AST before the direct HIR adapter or Cranelift is
 invoked. This is covered by a regression test for optional chaining:
 SWC accepts `value?.length`, while Nexa rejects the unsupported AST with a
 checker error. Unsupported TS grammar therefore cannot silently fall through
