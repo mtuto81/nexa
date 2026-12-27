@@ -1221,6 +1221,109 @@ mod safety_tests {
     }
 
     #[test]
+    fn array_bounds_and_allocation_errors_are_diagnosed() {
+        let cases: &[(&str, &str, i32, &str)] = &[
+            ("number_neg_read", "let a: number[] = new Array<number>(3); a[0] = 10; std.log(a[-1]);", 134, "array index -1 out of bounds (length 3)"),
+            ("number_len_read", "let a: number[] = new Array<number>(3); a[0] = 10; std.log(a[3]);", 134, "array index 3 out of bounds (length 3)"),
+            ("number_neg_write", "let a: number[] = new Array<number>(3); a[-1] = 9; std.log(a[0]);", 134, "array index -1 out of bounds (length 3)"),
+            ("number_len_write", "let a: number[] = new Array<number>(3); a[3] = 9; std.log(a[0]);", 134, "array index 3 out of bounds (length 3)"),
+            ("string_len_read", "let a: string[] = new Array<string>(2); a[0] = \"hi\"; std.log(a[2]);", 134, "array index 2 out of bounds (length 2)"),
+            ("string_neg_write", "let a: string[] = new Array<string>(2); a[-1] = \"x\"; std.log(a[0]);", 134, "array index -1 out of bounds (length 2)"),
+            ("f32_len_read", "let a: f32[] = new Array<f32>(2); a[0] = 1.5; std.log(a[2]);", 134, "array index 2 out of bounds (length 2)"),
+            ("f32_neg_write", "let a: f32[] = new Array<f32>(2); a[-1] = 1.5; std.log(a[0]);", 134, "array index -1 out of bounds (length 2)"),
+            ("negative_number_len", "let a: number[] = new Array<number>(-1); std.log(a.length);", 134, "negative array length"),
+            ("negative_string_len", "let a: string[] = new Array<string>(-1); std.log(a.length);", 134, "negative array length"),
+            ("negative_f32_len", "let a: f32[] = new Array<f32>(-5); std.log(a.length);", 134, "negative array length"),
+            ("extreme_len", "let a: number[] = new Array<number>(9999999999999999); std.log(a.length);", 70, "out of memory allocating array"),
+        ];
+        for (tag, body, expected_code, expected_stderr) in cases {
+            let source = format!("function main(): number {{\n  {body}\n  return 0;\n}}\nmain();\n");
+            let exe = compile_prog_with_externs(&source, &format!("array_check_{tag}"));
+            let output = Command::new(exe).output().unwrap();
+            assert_eq!(output.status.code(), Some(*expected_code), "{tag}: unexpected exit status");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(expected_stderr), "{tag}: expected `{expected_stderr}` in stderr, got `{stderr}`");
+        }
+    }
+
+    #[test]
+    fn array_valid_elements_and_pointer_validation() {
+        let source = r#"
+            function main(): number {
+              let nums: number[] = new Array<number>(3);
+              nums[0] = 10;
+              nums[2] = 30;
+              let words: string[] = new Array<string>(2);
+              words[0] = "first";
+              words[1] = "last";
+              let floats: f32[] = new Array<f32>(2);
+              floats[0] = 1.5;
+              floats[1] = 2.5;
+              std.log(nums[0]);
+              std.log(nums[2]);
+              std.log(words[0]);
+              std.log(words[1]);
+              std.log(floats[0]);
+              std.log(floats[1]);
+              return 0;
+            }
+            main();
+        "#;
+        assert_eq!(
+            build_and_run_prog_with_externs(source, "array_valid_bounds"),
+            "10\n30\nfirst\nlast\n1.5\n2.5\n"
+        );
+
+        let dir = scratch_dir("array_pointer_validation");
+        let c_source = dir.join("array_pointer_validation.c");
+        let executable = dir.join("array_pointer_validation");
+        fs::write(&c_source, r#"
+            #include <stdint.h>
+            #include <string.h>
+            int64_t nexa_array_new(int64_t);
+            int64_t nexa_string_array_new(int64_t);
+            int64_t nexa_class_new(int64_t, int64_t);
+            int64_t nexa_array_get(int64_t, int64_t);
+            int64_t nexa_string_array_get(int64_t, int64_t);
+            int64_t nexa_array_get_f32(int64_t, int64_t);
+            void nexa_rc_dec(int64_t);
+            int main(int argc, char **argv) {
+                const char *mode = argc > 1 ? argv[1] : "";
+                if (!strcmp(mode, "overflow")) { nexa_array_new(INT64_MAX); return 0; }
+                if (!strcmp(mode, "overflow_string")) { nexa_string_array_new(INT64_MAX); return 0; }
+                if (!strcmp(mode, "null")) { nexa_array_get(0, 0); return 0; }
+                if (!strcmp(mode, "wrong_kind")) { int64_t obj = nexa_class_new(16, 0); nexa_array_get_f32(obj, 0); return 0; }
+                if (!strcmp(mode, "wrong_kind_string")) { int64_t obj = nexa_class_new(16, 0); nexa_string_array_get(obj, 0); return 0; }
+                if (!strcmp(mode, "wrong_kind_generic")) { int64_t obj = nexa_class_new(16, 0); nexa_array_get(obj, 0); return 0; }
+                if (!strcmp(mode, "freed")) { int64_t a = nexa_array_new(2); nexa_rc_dec(a); nexa_array_get(a, 0); return 0; }
+                return 0;
+            }
+        "#).unwrap();
+        let status = Command::new("gcc")
+            .arg(&c_source)
+            .arg(runtime_lib())
+            .arg("-o")
+            .arg(&executable)
+            .status()
+            .unwrap();
+        assert!(status.success(), "array pointer validation helper failed to compile");
+        for (mode, expected) in [
+            ("overflow", "array allocation size overflow"),
+            ("overflow_string", "array allocation size overflow"),
+            ("null", "nexa: null array"),
+            ("wrong_kind", "invalid array pointer"),
+            ("wrong_kind_string", "invalid array pointer"),
+            ("wrong_kind_generic", "invalid array pointer"),
+            ("freed", "invalid or already-released Nexa RC pointer"),
+        ] {
+            let output = Command::new(&executable).arg(mode).output().unwrap();
+            assert_eq!(output.status.code(), Some(134), "{mode}: expected abort status 134");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(expected), "{mode}: expected `{expected}` in stderr, got `{stderr}`");
+        }
+    }
+
+    #[test]
     fn unsized_array_literal_is_a_compile_error() {
         // The version precludes growable arrays, so an unsized `[]` must be
         // rejected at compile time rather than silently using a placeholder

@@ -184,11 +184,16 @@ fn rc_header(ptr: i64) -> *mut RcHeader {
     header
 }
 
-fn rc_alloc(size: usize, kind: u64, aux: u64) -> *mut u8 {
+fn rc_alloc(payload_size: usize, kind: u64, aux: u64) -> *mut u8 {
+    let Some(total) = payload_size.checked_add(std::mem::size_of::<RcHeader>()) else {
+        eprintln!("nexa: allocation size overflow");
+        std::io::stderr().flush().ok();
+        unsafe { _exit(134) }
+    };
     if should_fail_alloc() {
         return std::ptr::null_mut();
     }
-    let header = unsafe { calloc(1, std::mem::size_of::<RcHeader>() + size) } as *mut RcHeader;
+    let header = unsafe { calloc(1, total) } as *mut RcHeader;
     if header.is_null() {
         return std::ptr::null_mut();
     }
@@ -658,64 +663,151 @@ pub extern "C" fn nexa_class_new(size: i64, rc_field_mask: i64) -> i64 {
     ptr as i64
 }
 
+fn checked_array_index(array: i64, index: i64, expected: u64) -> usize {
+    if array == 0 {
+        eprintln!("nexa: null array");
+        std::io::stderr().flush().ok();
+        unsafe { _exit(134) }
+    }
+
+    let header = rc_header(array);
+    let kind = unsafe { (*header).kind };
+    let kind_ok = if expected == NEXA_RC_ARRAY {
+        kind == NEXA_RC_ARRAY || kind == NEXA_RC_STRING_ARRAY
+    } else {
+        kind == expected
+    };
+    if !kind_ok {
+        eprintln!(
+            "nexa: invalid array pointer ({array:#018x}, kind {kind})"
+        );
+        std::io::stderr().flush().ok();
+        unsafe { _exit(134) }
+    }
+
+    let length = unsafe { *(array as *const i64) };
+
+    if index < 0 || index >= length {
+        eprintln!(
+            "nexa: array index {} out of bounds (length {})",
+            index, length
+        );
+        std::io::stderr().flush().ok();
+        unsafe { _exit(134) }
+    }
+
+    index as usize
+}
+
 #[no_mangle]
 pub extern "C" fn nexa_array_new(length: i64) -> i64 {
-    let size = (length.max(0) as usize + 1) * std::mem::size_of::<i64>();
-    let buf = rc_alloc(size, NEXA_RC_ARRAY, 0) as *mut i64;
-    if buf.is_null() {
-        return 0;
+    if length < 0 {
+        eprintln!("nexa: negative array length");
+        std::io::stderr().flush().ok();
+        unsafe { _exit(134) }
     }
+
+    let Some(size) = (length as usize)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<i64>()))
+    else {
+        eprintln!("nexa: array allocation size overflow");
+        std::io::stderr().flush().ok();
+        unsafe { _exit(134) }
+    };
+
+    let buf = rc_alloc(size, NEXA_RC_ARRAY, 0) as *mut i64;
+
+    if buf.is_null() {
+        out_of_memory("array");
+    }
+
     LIVE_ARRAY_COUNT.fetch_add(1, Ordering::SeqCst);
+
     unsafe {
         *buf = length;
     }
-    // The array pointer addresses the length slot; elements start one slot
-    // later. Keeping the pointer at the payload start means the shared RC
-    // header lookup works uniformly for arrays and other untagged values.
+
     buf as i64
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_string_array_new(length: i64) -> i64 {
-    let size = (length.max(0) as usize + 1) * std::mem::size_of::<i64>();
+    if length < 0 {
+        eprintln!("nexa: negative array length");
+        std::io::stderr().flush().ok();
+        unsafe { _exit(134) }
+    }
+
+    let Some(size) = (length as usize)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<i64>()))
+    else {
+        eprintln!("nexa: array allocation size overflow");
+        std::io::stderr().flush().ok();
+        unsafe { _exit(134) }
+    };
+
     let buf = rc_alloc(size, NEXA_RC_STRING_ARRAY, 0) as *mut i64;
-    if buf.is_null() { return 0; }
+    if buf.is_null() {
+        out_of_memory("string array");
+    }
     LIVE_ARRAY_COUNT.fetch_add(1, Ordering::SeqCst);
-    unsafe { *buf = length.max(0); }
+    unsafe {
+        *buf = length;
+    }
     buf as i64
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_get(array: i64, index: i64) -> i64 {
-    unsafe { *((array as *const i64).add(1 + index as usize)) }
+    let index = checked_array_index(array, index, NEXA_RC_ARRAY);
+    unsafe { *((array as *const i64).add(1 + index)) }
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_set(array: i64, index: i64, value: i64) -> i64 {
-    let slot = unsafe { (array as *mut i64).add(1 + index as usize) };
+    let index = checked_array_index(array, index, NEXA_RC_ARRAY);
+    let slot = unsafe { (array as *mut i64).add(1 + index) };
     let is_string_array = unsafe { (*rc_header(array)).kind == NEXA_RC_STRING_ARRAY };
     if is_string_array {
         nexa_rc_inc(value);
         let old = unsafe { *slot };
         unsafe { *slot = value; }
         nexa_rc_dec(old);
-    } else { unsafe { *slot = value; } }
+    } else {
+        unsafe { *slot = value; }
+    }
     value
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_string_array_get(array: i64, index: i64) -> i64 {
-    unsafe { *((array as *const i64).add(1 + index as usize)) }
+    let index = checked_array_index(array, index, NEXA_RC_STRING_ARRAY);
+    unsafe { *((array as *const i64).add(1 + index)) }
+}
+
+#[no_mangle]
+pub extern "C" fn nexa_string_array_set(array: i64, index: i64, value: i64) -> i64 {
+    let index = checked_array_index(array, index, NEXA_RC_STRING_ARRAY);
+    let slot = unsafe { (array as *mut i64).add(1 + index) };
+    nexa_rc_inc(value);
+    let old = unsafe { *slot };
+    unsafe { *slot = value; }
+    nexa_rc_dec(old);
+    value
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_get_f32(array: i64, index: i64) -> i64 {
-    unsafe { *((array as *const i32).add(2 + index as usize)) as i64 }
+    let index = checked_array_index(array, index, NEXA_RC_ARRAY);
+    unsafe { *((array as *const i32).add(2 + index)) as i64 }
 }
 
 #[no_mangle]
 pub extern "C" fn nexa_array_set_f32(array: i64, index: i64, value: i64) -> i64 {
-    unsafe { *((array as *mut i32).add(2 + index as usize)) = value as i32 };
+    let index = checked_array_index(array, index, NEXA_RC_ARRAY);
+    unsafe { *((array as *mut i32).add(2 + index)) = value as i32 };
     value
 }
 
