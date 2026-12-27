@@ -2766,14 +2766,26 @@ mod safety_tests {
               std.log(fs.exists("{}"));
               std.log(fs.readTextFile("{}"));
               std.log(fs.exists("{}"));
+
+              let converted: Buffer = fs.bufferFromString("hello");
+              std.log(converted.length);
+              let convertedText: string = std.fromCString(converted.data, converted.length);
+              std.log(convertedText);
+              fs.freeBuffer(converted);
+              let emptyConverted: Buffer = fs.bufferFromString("");
+              std.log(emptyConverted.length);
+              fs.freeBuffer(emptyConverted);
+              std.log(fs.remove("{}"));
+              std.log(fs.exists("{}"));
+              std.log(fs.remove("{}"));
               return 0;
             }}
 
             main();
-        "#, data_path.display(), data_path.display(), data_path.display(), text_path.display(), text_path.display(), text_path.display(), text_path.display(), missing_path.display());
+        "#, data_path.display(), data_path.display(), data_path.display(), text_path.display(), text_path.display(), text_path.display(), text_path.display(), missing_path.display(), text_path.display(), text_path.display(), missing_path.display());
         let entry = write_module(&dir, "main.ts", &source);
         assert_eq!(build_and_run(&entry).expect("std/fs and std/time should compile and run"),
-            "3\n1\n4\ntrue\n5\n6\ntrue\nhello world\nfalse\n");
+            "3\n1\n4\ntrue\n5\n6\ntrue\nhello world\nfalse\n5\nhello\n0\ntrue\nfalse\nfalse\n");
     }
 
     #[test]

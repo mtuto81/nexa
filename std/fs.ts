@@ -84,3 +84,26 @@ export function appendTextFile(path: string, data: string): i64 {
 export function exists(path: string): boolean {
   return sys.sysAccess(path, 0) == 0;
 }
+
+export function remove(path: string): boolean {
+  return sys.sysUnlink(path) == 0;
+}
+
+export function bufferFromString(data: string): Buffer {
+  let length: i64 = std.strlen(data);
+  if (length == 0) {
+    return new Buffer(0, 0);
+  }
+  let out: Pointer = mem.alloc(length);
+  if (std.ptrToNum(out) <= 0) {
+    return new Buffer(0, 0);
+  }
+  let src: Pointer = std.toCString(data);
+  let i: i64 = 0;
+  while (i < length) {
+    let value: i64 = std.load8(std.ptrAdd(src, i));
+    std.store8(std.ptrAdd(out, i), value);
+    i = i + 1;
+  }
+  return new Buffer(out, length);
+}

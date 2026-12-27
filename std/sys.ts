@@ -20,6 +20,7 @@ export const SYS_MMAP: i64 = 9;
 export const SYS_MUNMAP: i64 = 11;
 export const SYS_BRK: i64 = 12;
 export const SYS_ACCESS: i64 = 21;
+export const SYS_UNLINK: i64 = 87;
 export const SYS_NANOSLEEP: i64 = 35;
 export const SYS_GETPID: i64 = 39;
 export const SYS_SOCKET: i64 = 41;
@@ -88,6 +89,10 @@ export function sysLseek(fd: i64, offset: i64, whence: i64): i64 {
 
 export function sysAccess(path: string, mode: i64): i64 {
   return std.syscall(SYS_ACCESS, std.ptrToNum(std.toCString(path)), mode, 0, 0, 0, 0);
+}
+
+export function sysUnlink(path: string): i64 {
+  return std.syscall(SYS_UNLINK, std.ptrToNum(std.toCString(path)), 0, 0, 0, 0, 0);
 }
 
 // Anonymous private read/write mapping. The kernel rounds the length up to a
