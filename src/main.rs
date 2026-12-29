@@ -685,12 +685,38 @@ fn subst_expr(e: &mut Expr, ty: ir::IrType) {
     }
 }
 
-fn run() -> Result<(), String> {
-    let raw: Vec<String> = env::args().skip(1).collect();
+/// Parse `nexa [build] [--debug] <source.ts> [-o executable]` arguments,
+/// allowing `-o` (and its output path) to appear before the source file.
+fn parse_cli_args(raw: &[String]) -> Result<(bool, String, String), String> {
     if raw.is_empty() { return Err("usage: nexa [build] [--debug] <source.ts> [-o executable]".into()); }
     let debug = raw.iter().any(|x| x == "--debug");
-    let source = raw.iter().find(|x| !x.starts_with('-') && *x != "build").ok_or_else(|| "missing TypeScript source file".to_string())?.clone();
-    let out = raw.iter().position(|x| x == "-o").and_then(|i| raw.get(i + 1)).cloned().unwrap_or_else(|| "a.out".into());
+    let mut source: Option<String> = None;
+    let mut out = "a.out".to_string();
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--debug" | "build" => {}
+            "-o" => {
+                i += 1;
+                let value = raw.get(i).ok_or("missing output path after -o")?;
+                out = value.clone();
+            }
+            x if x.starts_with('-') => {}
+            x => {
+                if source.is_none() {
+                    source = Some(x.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    let source = source.ok_or_else(|| "missing TypeScript source file".to_string())?;
+    Ok((debug, source, out))
+}
+
+fn run() -> Result<(), String> {
+    let raw: Vec<String> = env::args().skip(1).collect();
+    let (debug, source, out) = parse_cli_args(&raw)?;
     let flat = modules::resolve_and_flatten(Path::new(&source))?;
     let (externs, clean) = extract_extern_blocks_named(&flat.code, &source)?;
     let swc_src = blank_defer_markers(&blank_unsafe_markers_named(&clean, &source)?)?;
@@ -3783,7 +3809,7 @@ mod safety_tests {
     fn build_and_run_with_args(entry: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
         build_and_run_with_environment(entry, args, envs, &[])
     }
-    fn build_and_run_with_environment(entry: &std::path::Path, args: &[&str], envs: &[(&str, &str)], removed: &[&str]) -> Result<String, String> {
+    fn build_module_executable(entry: &std::path::Path) -> Result<std::path::PathBuf, String> {
         let flat = crate::modules::resolve_and_flatten(entry)?;
         let (externs, clean) = extract_extern_blocks(&flat.code)?;
         let swc_src = blank_defer_markers(&blank_unsafe_markers(&clean)?)?;
@@ -3808,6 +3834,10 @@ mod safety_tests {
         let out = unique.with_extension("bin");
         let status = Command::new("gcc").args([objpath.to_str().unwrap(), runtime_lib(), "-o", out.to_str().unwrap()]).status().map_err(|e| e.to_string())?;
         if !status.success() { return Err("gcc link failed".into()); }
+        Ok(out)
+    }
+    fn build_and_run_with_environment(entry: &std::path::Path, args: &[&str], envs: &[(&str, &str)], removed: &[&str]) -> Result<String, String> {
+        let out = build_module_executable(entry)?;
         let mut command = Command::new(&out);
         command.args(args).envs(envs.iter().copied());
         for key in removed { command.env_remove(key); }
@@ -4382,6 +4412,131 @@ mod safety_tests {
         "#;
         let err = parse_typescript(source, "objanon.ts").unwrap_err();
         assert!(err.contains("Nexa type-level checker supports only scalar keyword types"), "expected anonymous-type rejection, got: {err}");
+    }
+
+    #[test]
+    fn boolean_pointer_and_class_comparisons_and_short_circuit() {
+        let source = r#"
+            class Item { value: number; constructor(value: number) { this.value = value; } }
+            function boom(): boolean { std.log("BOOM"); return true; }
+            function main(): number {
+              let t: boolean = true;
+              let f: boolean = false;
+              std.log(t == f);
+              std.log(t != f);
+              std.log(t == true);
+              std.log(f == false);
+              std.log(!t);
+              std.log(!f);
+              std.log(t && f);
+              std.log(t || f);
+              std.log(f && boom());
+              std.log(t || boom());
+              std.log(t && boom());
+              std.log(f || boom());
+              let p: Pointer = std.toCString("a");
+              let q: Pointer = std.toCString("b");
+              std.log(p == q);
+              std.log(p != q);
+              std.log(p == p);
+              let a: Item = new Item(1);
+              let b: Item = new Item(1);
+              std.log(a == a);
+              std.log(a != b);
+              return 0;
+            }
+            main();
+        "#;
+        let out = build_and_run_prog_with_externs(source, "bool_ptr_shortcircuit");
+        assert_eq!(
+            out,
+            "false\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\ntrue\nfalse\ntrue\nBOOM\ntrue\nBOOM\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn char_at_and_from_c_string_bounds_are_diagnosed() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("charat_negative", "std.log(std.charAt(\"hi\", -1));", "string index -1 out of bounds (length 2)"),
+            ("charat_past_end", "std.log(std.charAt(\"hi\", 1000000));", "string index 1000000 out of bounds (length 2)"),
+            ("charat_at_len", "std.log(std.charAt(\"hi\", 2));", "string index 2 out of bounds (length 2)"),
+            ("fromcstring_past_end", "std.log(std.fromCString(std.toCString(\"hi\"), 1000000));", "std.fromCString length 1000000 exceeds string length 2"),
+            ("fromcstring_one_past_end", "std.log(std.fromCString(std.toCString(\"hi\"), 3));", "std.fromCString length 3 exceeds string length 2"),
+        ];
+        for (tag, body, expected_stderr) in cases {
+            let source = format!("function main(): number {{\n  {body}\n  return 0;\n}}\nmain();\n");
+            let exe = compile_prog_with_externs(&source, &format!("str_bounds_{tag}"));
+            let output = Command::new(exe).output().unwrap();
+            assert_eq!(output.status.code(), Some(134), "{tag}: unexpected exit status");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(expected_stderr), "{tag}: expected `{expected_stderr}` in stderr, got `{stderr}`");
+        }
+    }
+
+    #[test]
+    fn char_at_and_from_c_string_valid_lengths_work() {
+        let source = r#"
+            import * as fs from "std/fs";
+
+            function main(): number {
+              std.log(std.charAt("hi", 0));
+              std.log(std.charAt("hi", 1));
+              std.log(std.fromCString(std.toCString("hi"), 2));
+              let buf: Buffer = fs.bufferFromString("hello");
+              std.log(std.fromCString(buf.data, buf.length));
+              fs.freeBuffer(buf);
+              return 0;
+            }
+            main();
+        "#;
+        let dir = scratch_dir("str_bounds_ok");
+        let entry = write_module(&dir, "main.ts", source);
+        assert_eq!(build_and_run(&entry).unwrap(), "h\ni\nhi\nhello\n");
+    }
+
+    #[test]
+    fn mem_alloc_rejects_nonpositive_and_overflowing_sizes() {
+        let source = r#"
+            import * as mem from "std/mem";
+
+            function main(): number {
+              let neg: Pointer = mem.alloc(-16);
+              std.log(std.ptrToNum(neg) == 0);
+              mem.dealloc(neg);
+              let zero: Pointer = mem.alloc(0);
+              std.log(std.ptrToNum(zero) == 0);
+              mem.dealloc(zero);
+              let overflow: Pointer = mem.alloc(9223372036854775807);
+              std.log(std.ptrToNum(overflow) == 0);
+              mem.dealloc(overflow);
+              let ok: Pointer = mem.alloc(16);
+              std.log(std.ptrToNum(ok) > 0);
+              mem.dealloc(ok);
+              return 0;
+            }
+            main();
+        "#;
+        let dir = scratch_dir("mem_alloc_bounds");
+        let entry = write_module(&dir, "main.ts", source);
+        assert_eq!(build_and_run(&entry).unwrap(), "true\ntrue\ntrue\ntrue\n");
+    }
+
+    #[test]
+    fn cli_args_accept_output_flag_before_source() {
+        let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_cli_args(&args(&["-o", "/tmp/out", "build", "--debug", "prog.ts"])),
+            Ok((true, "prog.ts".to_string(), "/tmp/out".to_string()))
+        );
+        assert_eq!(
+            parse_cli_args(&args(&["prog.ts", "-o", "/tmp/out"])),
+            Ok((false, "prog.ts".to_string(), "/tmp/out".to_string()))
+        );
+        assert_eq!(
+            parse_cli_args(&args(&["prog.ts"])),
+            Ok((false, "prog.ts".to_string(), "a.out".to_string()))
+        );
+        assert!(parse_cli_args(&args(&["-o"])).is_err());
     }
 }
 

@@ -55,7 +55,7 @@ export function spawn(program: string, args: string[]): ChildProcess {
 // Output buffers are binary and are not NUL-terminated. Free each buffer (or
 // call freeResult) when its bytes are no longer needed.
 export function freeBuffer(buffer: ProcessBuffer): void {
-  if (std.ptrToNum(buffer.data) != 0) { mem.dealloc(buffer.data); }
+  if (std.ptrToNum(buffer.data) > 0) { mem.dealloc(buffer.data); }
   buffer.data = std.numToPtr(0);
   buffer.length = 0;
 }

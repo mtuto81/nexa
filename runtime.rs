@@ -8,7 +8,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
@@ -459,13 +459,70 @@ pub extern "C" fn nexa_concat_str(a: i64, b: i64) -> i64 {
     }
 }
 
+static STATIC_STRING_LENGTHS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+/// Record the byte length of a compile-time literal's data pointer. The
+/// compiler calls this once from the process entry wrapper; it lets raw-pointer
+/// helpers validate lengths derived from literal strings.
+#[no_mangle]
+pub extern "C" fn nexa_register_static_string(data_ptr: i64, len: i64) {
+    if data_ptr <= 0 || len < 0 {
+        return;
+    }
+    STATIC_STRING_LENGTHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(data_ptr as usize, len as usize);
+}
+
+/// Known byte length of a raw data pointer, for pointers that belong to a
+/// Nexa-managed string (either a compile-time literal or a live RC string).
+/// Arbitrary raw pointers (mmap buffers, C-owned memory) return `None`.
+fn known_string_len(data_ptr: i64) -> Option<usize> {
+    if data_ptr <= 0 {
+        return None;
+    }
+    if let Some(len) = STATIC_STRING_LENGTHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&(data_ptr as usize)).copied())
+    {
+        return Some(len);
+    }
+    let len_addr = (data_ptr as usize).checked_sub(std::mem::size_of::<i64>())? as *mut i64;
+    let header = (len_addr as *mut RcHeader).wrapping_sub(1);
+    if !is_registered(header) || unsafe { (*header).kind } != NEXA_RC_STRING {
+        return None;
+    }
+    let len = unsafe { *len_addr };
+    (len >= 0).then_some(len as usize)
+}
+
 #[no_mangle]
 pub extern "C" fn nexa_from_cstring(src_ptr: i64, n: i64) -> i64 {
     let src = (src_ptr & TAG_MASK) as *const u8;
     let len = n.max(0) as usize;
+    if src_ptr != 0 {
+        if let Some(known) = known_string_len(src as i64) {
+            if len > known {
+                eprintln!(
+                    "nexa: std.fromCString length {} exceeds string length {}",
+                    len, known
+                );
+                std::io::stderr().flush().ok();
+                unsafe { _exit(134) }
+            }
+        }
+    }
     unsafe {
         let bytes = std::slice::from_raw_parts(src, len);
-        alloc_string(bytes)
+        let string = alloc_string(bytes);
+        if string == 0 {
+            out_of_memory("string from C string");
+        }
+        string
     }
 }
 
@@ -516,9 +573,25 @@ pub extern "C" fn nexa_strlen(tagged: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn nexa_char_at(tagged: i64, index: i64) -> i64 {
+    if !is_static_string(tagged) {
+        rc_header(tagged);
+    }
     unsafe {
-        let byte = *(str_data(tagged).add(index.max(0) as usize));
-        alloc_string(&[byte]) | STRING_TAG
+        let len = str_len(tagged) as i64;
+        if index < 0 || index >= len {
+            eprintln!(
+                "nexa: string index {} out of bounds (length {})",
+                index, len
+            );
+            std::io::stderr().flush().ok();
+            unsafe { _exit(134) }
+        }
+        let byte = *str_data(tagged).add(index as usize);
+        let string = alloc_string(&[byte]);
+        if string == 0 {
+            out_of_memory("string byte");
+        }
+        string | STRING_TAG
     }
 }
 

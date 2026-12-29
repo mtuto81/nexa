@@ -152,6 +152,7 @@ pub(crate) struct Compiler {
     proc_exec1: FuncId, proc_exec2: FuncId, proc_pipe: FuncId,
     proc_pipe_read: FuncId, proc_pipe_write: FuncId,
     syscall: FuncId,
+    register_static_string: FuncId,
     strings: HashMap<Vec<u8>, DataId>,
     class_new: FuncId,
     class_defs: HashMap<String, ClassDef>,
@@ -272,7 +273,7 @@ impl Compiler {
         };
         Ok(value)
     }
-    pub(crate) fn new() -> Result<Self, String> { let isa = cranelift_codegen::isa::lookup(target_lexicon::HOST).map_err(|e| e.to_string())?.finish(settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?; let b = ObjectBuilder::new(isa, "nexa", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?; let m = ObjectModule::new(b); let mut c = Self { m, funcs: HashMap::new(), returns: HashMap::new(), closures: HashMap::new(), closure_defs: HashMap::new(), active_kinds: HashMap::new(), active_cells: HashSet::new(), cell_vars: HashMap::new(), current_func: String::new(), closure_index: HashMap::new(), print_i64: FuncId::from_u32(0), print_u64: FuncId::from_u32(0), print_bool: FuncId::from_u32(0), print_str: FuncId::from_u32(0), print_f64: FuncId::from_u32(0), print_f32: FuncId::from_u32(0), array_new: FuncId::from_u32(0), array_get: FuncId::from_u32(0), array_set: FuncId::from_u32(0), array_get_f32: FuncId::from_u32(0), array_set_f32: FuncId::from_u32(0), concat_str: FuncId::from_u32(0), env_new: FuncId::from_u32(0), env_get: FuncId::from_u32(0), env_set: FuncId::from_u32(0), cell_new: FuncId::from_u32(0), cell_get: FuncId::from_u32(0), cell_set: FuncId::from_u32(0), closure_new: FuncId::from_u32(0), closure_call: FuncId::from_u32(0), rc_inc: FuncId::from_u32(0), rc_dec: FuncId::from_u32(0), free: FuncId::from_u32(0), stdin_line: FuncId::from_u32(0), parse_number: FuncId::from_u32(0), from_cstring: FuncId::from_u32(0), string_from_cstr: FuncId::from_u32(0), str_eq: FuncId::from_u32(0), strlen: FuncId::from_u32(0), char_at: FuncId::from_u32(0), proc_exec1: FuncId::from_u32(0), proc_exec2: FuncId::from_u32(0), proc_pipe: FuncId::from_u32(0), proc_pipe_read: FuncId::from_u32(0), proc_pipe_write: FuncId::from_u32(0), syscall: FuncId::from_u32(0), strings: HashMap::new(), class_new: FuncId::from_u32(0), class_defs: HashMap::new(), extern_funcs: HashMap::new(), extern_abis: HashMap::new(), extern_rets: HashMap::new(), globals: HashMap::new(), class_sizes: HashMap::new(), class_offsets: HashMap::new(), class_rc_masks: HashMap::new(), interface_defs: Vec::new(), param_types: HashMap::new(), extern_param_types: HashMap::new(), deferred: Vec::new(), captured_mutables: HashSet::new(), borrowed_vars: HashSet::new(), temp_index: 0, pending_temps: Vec::new() }; c.print_i64 = c.import("nexa_print_i64", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_u64 = c.import("nexa_print_u64", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_bool = c.import("nexa_print_bool", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_str = c.import("nexa_print_cstr", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_new = c.import("nexa_array_new", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_get = c.import("nexa_array_get", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_set = c.import("nexa_array_set", vec![AbiParam::new(types::I64), AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
+    pub(crate) fn new() -> Result<Self, String> { let isa = cranelift_codegen::isa::lookup(target_lexicon::HOST).map_err(|e| e.to_string())?.finish(settings::Flags::new(settings::builder())).map_err(|e| e.to_string())?; let b = ObjectBuilder::new(isa, "nexa", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?; let m = ObjectModule::new(b); let mut c = Self { m, funcs: HashMap::new(), returns: HashMap::new(), closures: HashMap::new(), closure_defs: HashMap::new(), active_kinds: HashMap::new(), active_cells: HashSet::new(), cell_vars: HashMap::new(), current_func: String::new(), closure_index: HashMap::new(), print_i64: FuncId::from_u32(0), print_u64: FuncId::from_u32(0), print_bool: FuncId::from_u32(0), print_str: FuncId::from_u32(0), print_f64: FuncId::from_u32(0), print_f32: FuncId::from_u32(0), array_new: FuncId::from_u32(0), array_get: FuncId::from_u32(0), array_set: FuncId::from_u32(0), array_get_f32: FuncId::from_u32(0), array_set_f32: FuncId::from_u32(0), concat_str: FuncId::from_u32(0), env_new: FuncId::from_u32(0), env_get: FuncId::from_u32(0), env_set: FuncId::from_u32(0), cell_new: FuncId::from_u32(0), cell_get: FuncId::from_u32(0), cell_set: FuncId::from_u32(0), closure_new: FuncId::from_u32(0), closure_call: FuncId::from_u32(0), rc_inc: FuncId::from_u32(0), rc_dec: FuncId::from_u32(0), free: FuncId::from_u32(0), stdin_line: FuncId::from_u32(0), parse_number: FuncId::from_u32(0), from_cstring: FuncId::from_u32(0), string_from_cstr: FuncId::from_u32(0), str_eq: FuncId::from_u32(0), strlen: FuncId::from_u32(0), char_at: FuncId::from_u32(0), proc_exec1: FuncId::from_u32(0), proc_exec2: FuncId::from_u32(0), proc_pipe: FuncId::from_u32(0), proc_pipe_read: FuncId::from_u32(0), proc_pipe_write: FuncId::from_u32(0), syscall: FuncId::from_u32(0), register_static_string: FuncId::from_u32(0), strings: HashMap::new(), class_new: FuncId::from_u32(0), class_defs: HashMap::new(), extern_funcs: HashMap::new(), extern_abis: HashMap::new(), extern_rets: HashMap::new(), globals: HashMap::new(), class_sizes: HashMap::new(), class_offsets: HashMap::new(), class_rc_masks: HashMap::new(), interface_defs: Vec::new(), param_types: HashMap::new(), extern_param_types: HashMap::new(), deferred: Vec::new(), captured_mutables: HashSet::new(), borrowed_vars: HashSet::new(), temp_index: 0, pending_temps: Vec::new() }; c.print_i64 = c.import("nexa_print_i64", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_u64 = c.import("nexa_print_u64", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_bool = c.import("nexa_print_bool", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.print_str = c.import("nexa_print_cstr", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_new = c.import("nexa_array_new", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_get = c.import("nexa_array_get", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.array_set = c.import("nexa_array_set", vec![AbiParam::new(types::I64), AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
  c.array_get_f32 = c.import("nexa_array_get_f32", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
  c.array_set_f32 = c.import("nexa_array_set_f32", vec![AbiParam::new(types::I64), AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
  c.print_f64 = c.import("nexa_print_f64", vec![AbiParam::new(types::F64)], vec![AbiParam::new(types::I64)])?;
@@ -289,7 +290,7 @@ impl Compiler {
  c.funcs.insert("__nexa_runtime_process_spawn".into(), process_spawn);
  let process_wait = c.import("nexa_process_wait_child", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?;
  c.funcs.insert("__nexa_runtime_process_wait".into(), process_wait);
- c.syscall = c.import("nexa_syscall6", vec![AbiParam::new(types::I64); 7], vec![AbiParam::new(types::I64)])?; c.class_new = c.import("nexa_class_new", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; Ok(c) }
+ c.syscall = c.import("nexa_syscall6", vec![AbiParam::new(types::I64); 7], vec![AbiParam::new(types::I64)])?; c.class_new = c.import("nexa_class_new", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)])?; c.register_static_string = c.import("nexa_register_static_string", vec![AbiParam::new(types::I64), AbiParam::new(types::I64)], vec![])?; Ok(c) }
     fn import(&mut self, n: &str, params: Vec<AbiParam>, returns: Vec<AbiParam>) -> Result<FuncId, String> { let mut s = Signature::new(self.m.isa().default_call_conv()); s.params = params; s.returns = returns; self.m.declare_function(n, Linkage::Import, &s).map_err(|e| e.to_string()) }
     fn define_process_main(&mut self) -> Result<(), String> {
         let Some(&entry_id) = self.funcs.get("main") else { return Ok(()); };
@@ -306,6 +307,20 @@ impl Compiler {
         let mut builder = FunctionBuilder::new(&mut fun, &mut builder_context);
         let entry = builder.create_block();
         builder.switch_to_block(entry);
+        // Publish compile-time literal lengths so runtime helpers (`charAt`,
+        // `fromCString`) can bounds-check pointers derived from literals.
+        let static_strings: Vec<(Vec<u8>, DataId)> = self.strings.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        if !static_strings.is_empty() {
+            let reg = self.m.declare_func_in_func(self.register_static_string, builder.func);
+            for (bytes, data_id) in static_strings {
+                let gv_ref = self.m.declare_data_in_func(data_id, builder.func);
+                let gv = builder.ins().symbol_value(types::I64, gv_ref);
+                let hdr = builder.ins().iconst(types::I64, 8);
+                let data_ptr = builder.ins().iadd(gv, hdr);
+                let len = builder.ins().iconst(types::I64, bytes.len() as i64);
+                builder.ins().call(reg, &[data_ptr, len]);
+            }
+        }
         let callee = self.m.declare_func_in_func(entry_id, builder.func);
         let call = builder.ins().call(callee, &[]);
         let status = if ret == ir::IrType::Void {
@@ -1204,8 +1219,135 @@ impl Compiler {
             let call = b.ins().call(callee, &xs);
             Ok(b.func.dfg.inst_results(call)[0])
         }
-        Expr::Unary(op, x) => { let v = self.emit(b, x, vars)?; if *op == '-' { if is_float(self.expr_kind(x)) { Ok(b.ins().fneg(v)) } else { Ok(b.ins().ineg(v)) } } else { Ok(b.ins().icmp_imm(IntCC::Equal, v, 0)) } }
-        Expr::Bin(a, op, c) => { let ta = self.expr_kind(a); let tc = self.expr_kind(c); let string_add = op == "+" && ta == ir::IrType::String && tc == ir::IrType::String; let string_cmp = (op == "==" || op == "!=") && ta == ir::IrType::String && tc == ir::IrType::String; let x = self.emit(b, a, vars)?; let y = self.emit(b, c, vars)?; let mut operand_temps: Vec<(Value, ir::IrType)> = Vec::new(); if !expr_is_borrowed(a) && needs_rc(ta) { operand_temps.push((x, ta)); } if !expr_is_borrowed(c) && needs_rc(tc) { operand_temps.push((y, tc)); } if string_add { let callee = self.m.declare_func_in_func(self.concat_str, b.func); let call = b.ins().call(callee, &[x, y]); let out = b.func.dfg.inst_results(call)[0]; self.release_temps(b, &operand_temps); return Ok(out); } if string_cmp { let callee = self.m.declare_func_in_func(self.str_eq, b.func); let call = b.ins().call(callee, &[x, y]); let eq = b.func.dfg.inst_results(call)[0]; self.release_temps(b, &operand_temps); if op == "==" { return Ok(eq); } let nz = b.ins().icmp_imm(IntCC::Equal, eq, 0); return Ok(b.ins().uextend(types::I64, nz)); } let pk = promote_to(ta, tc); let x = coerce(b, x, ta, pk); let y = coerce(b, y, tc, pk); if is_float(pk) { let float_cmp = |b: &mut FunctionBuilder, cc: FloatCC| { let v = b.ins().fcmp(cc, x, y); b.ins().uextend(types::I64, v) }; let v = match op.as_str() { "+" => b.ins().fadd(x, y), "-" => b.ins().fsub(x, y), "*" => b.ins().fmul(x, y), "/" => b.ins().fdiv(x, y), "%" => { let id = if let Some(id) = self.extern_funcs.get("__nexa_number_remainder") { *id } else { let id = self.import("nexa_number_remainder", vec![AbiParam::new(types::F64), AbiParam::new(types::F64)], vec![AbiParam::new(types::F64)])?; self.extern_funcs.insert("__nexa_number_remainder".into(), id); id }; let callee = self.m.declare_func_in_func(id, b.func); let call = b.ins().call(callee, &[x, y]); b.func.dfg.inst_results(call)[0] }, "==" => float_cmp(b, FloatCC::Equal), "!=" => float_cmp(b, FloatCC::NotEqual), "<" => float_cmp(b, FloatCC::LessThan), "<=" => float_cmp(b, FloatCC::LessThanOrEqual), ">" => float_cmp(b, FloatCC::GreaterThan), ">=" => float_cmp(b, FloatCC::GreaterThanOrEqual), _ => return Err(format!("unknown operator {op} for float operands")) }; self.release_temps(b, &operand_temps); return Ok(v); } let unsigned = pk == ir::IrType::U64; let v = match op.as_str() { "+" => b.ins().iadd(x, y), "-" => b.ins().isub(x, y), "*" => b.ins().imul(x, y), "/" if unsigned => b.ins().udiv(x, y), "/" => b.ins().sdiv(x, y), "%" if unsigned => b.ins().urem(x, y), "%" => b.ins().srem(x, y), "==" => b.ins().icmp(IntCC::Equal, x, y), "!=" => b.ins().icmp(IntCC::NotEqual, x, y), "<" if unsigned => b.ins().icmp(IntCC::UnsignedLessThan, x, y), "<=" if unsigned => b.ins().icmp(IntCC::UnsignedLessThanOrEqual, x, y), ">" if unsigned => b.ins().icmp(IntCC::UnsignedGreaterThan, x, y), ">=" if unsigned => b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, x, y), "<" => b.ins().icmp(IntCC::SignedLessThan, x, y), "<=" => b.ins().icmp(IntCC::SignedLessThanOrEqual, x, y), ">" => b.ins().icmp(IntCC::SignedGreaterThan, x, y), ">=" => b.ins().icmp(IntCC::SignedGreaterThanOrEqual, x, y), "&&" => b.ins().band(x, y), "||" => b.ins().bor(x, y), _ => return Err(format!("unknown operator {op}")) }; let v = if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") { b.ins().uextend(types::I64, v) } else { v }; self.release_temps(b, &operand_temps); Ok(v) }
+        Expr::Unary(op, x) => { let v = self.emit(b, x, vars)?; if *op == '-' { if is_float(self.expr_kind(x)) { Ok(b.ins().fneg(v)) } else { Ok(b.ins().ineg(v)) } } else { let flag = b.ins().icmp_imm(IntCC::Equal, v, 0); Ok(b.ins().uextend(types::I64, flag)) } }
+        Expr::Bin(a, op, c) => {
+            let ta = self.expr_kind(a);
+            let tc = self.expr_kind(c);
+            let string_add = op == "+" && ta == ir::IrType::String && tc == ir::IrType::String;
+            let string_cmp = (op == "==" || op == "!=") && ta == ir::IrType::String && tc == ir::IrType::String;
+
+            // Short-circuit logical operators: evaluate the right side only when needed.
+            if op == "&&" || op == "||" {
+                let x = self.emit_as(b, a, vars, ir::IrType::Boolean)?;
+                let left_block = b.current_block().expect("current block");
+                let rhs_block = b.create_block();
+                let merge_block = b.create_block();
+                b.append_block_param(merge_block, types::I64);
+                let zero = b.ins().iconst(types::I64, 0);
+                let one = b.ins().iconst(types::I64, 1);
+                if op == "&&" {
+                    b.ins().brif(x, rhs_block, &[], merge_block, &[zero.into()]);
+                } else {
+                    b.ins().brif(x, merge_block, &[one.into()], rhs_block, &[]);
+                }
+                let _ = left_block;
+                b.switch_to_block(rhs_block);
+                let y = self.emit_as(b, c, vars, ir::IrType::Boolean)?;
+                b.ins().jump(merge_block, &[y.into()]);
+                b.seal_block(rhs_block);
+                b.switch_to_block(merge_block);
+                b.seal_block(merge_block);
+                return Ok(b.block_params(merge_block)[0]);
+            }
+
+            let x = self.emit(b, a, vars)?;
+            let y = self.emit(b, c, vars)?;
+            let mut operand_temps: Vec<(Value, ir::IrType)> = Vec::new();
+            if !expr_is_borrowed(a) && needs_rc(ta) { operand_temps.push((x, ta)); }
+            if !expr_is_borrowed(c) && needs_rc(tc) { operand_temps.push((y, tc)); }
+            if string_add {
+                let callee = self.m.declare_func_in_func(self.concat_str, b.func);
+                let call = b.ins().call(callee, &[x, y]);
+                let out = b.func.dfg.inst_results(call)[0];
+                self.release_temps(b, &operand_temps);
+                return Ok(out);
+            }
+            if string_cmp {
+                let callee = self.m.declare_func_in_func(self.str_eq, b.func);
+                let call = b.ins().call(callee, &[x, y]);
+                let eq = b.func.dfg.inst_results(call)[0];
+                self.release_temps(b, &operand_temps);
+                if op == "==" { return Ok(eq); }
+                let nz = b.ins().icmp_imm(IntCC::Equal, eq, 0);
+                return Ok(b.ins().uextend(types::I64, nz));
+            }
+
+            let both_numeric = is_float(ta) || is_float(tc)
+                || matches!(ta, ir::IrType::I64 | ir::IrType::U64)
+                || matches!(tc, ir::IrType::I64 | ir::IrType::U64);
+            if both_numeric {
+                let pk = promote_to(ta, tc);
+                let x = coerce(b, x, ta, pk);
+                let y = coerce(b, y, tc, pk);
+                if is_float(pk) {
+                    let float_cmp = |b: &mut FunctionBuilder, cc: FloatCC| {
+                        let v = b.ins().fcmp(cc, x, y);
+                        b.ins().uextend(types::I64, v)
+                    };
+                    let v = match op.as_str() {
+                        "+" => b.ins().fadd(x, y),
+                        "-" => b.ins().fsub(x, y),
+                        "*" => b.ins().fmul(x, y),
+                        "/" => b.ins().fdiv(x, y),
+                        "%" => {
+                            let id = if let Some(id) = self.extern_funcs.get("__nexa_number_remainder") { *id } else {
+                                let id = self.import("nexa_number_remainder", vec![AbiParam::new(types::F64), AbiParam::new(types::F64)], vec![AbiParam::new(types::F64)])?;
+                                self.extern_funcs.insert("__nexa_number_remainder".into(), id);
+                                id
+                            };
+                            let callee = self.m.declare_func_in_func(id, b.func);
+                            let call = b.ins().call(callee, &[x, y]);
+                            b.func.dfg.inst_results(call)[0]
+                        }
+                        "==" => float_cmp(b, FloatCC::Equal),
+                        "!=" => float_cmp(b, FloatCC::NotEqual),
+                        "<" => float_cmp(b, FloatCC::LessThan),
+                        "<=" => float_cmp(b, FloatCC::LessThanOrEqual),
+                        ">" => float_cmp(b, FloatCC::GreaterThan),
+                        ">=" => float_cmp(b, FloatCC::GreaterThanOrEqual),
+                        _ => return Err(format!("unknown operator {op} for float operands")),
+                    };
+                    self.release_temps(b, &operand_temps);
+                    return Ok(v);
+                }
+                let unsigned = pk == ir::IrType::U64;
+                let v = match op.as_str() {
+                    "+" => b.ins().iadd(x, y),
+                    "-" => b.ins().isub(x, y),
+                    "*" => b.ins().imul(x, y),
+                    "/" if unsigned => b.ins().udiv(x, y),
+                    "/" => b.ins().sdiv(x, y),
+                    "%" if unsigned => b.ins().urem(x, y),
+                    "%" => b.ins().srem(x, y),
+                    "==" => b.ins().icmp(IntCC::Equal, x, y),
+                    "!=" => b.ins().icmp(IntCC::NotEqual, x, y),
+                    "<" if unsigned => b.ins().icmp(IntCC::UnsignedLessThan, x, y),
+                    "<=" if unsigned => b.ins().icmp(IntCC::UnsignedLessThanOrEqual, x, y),
+                    ">" if unsigned => b.ins().icmp(IntCC::UnsignedGreaterThan, x, y),
+                    ">=" if unsigned => b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, x, y),
+                    "<" => b.ins().icmp(IntCC::SignedLessThan, x, y),
+                    "<=" => b.ins().icmp(IntCC::SignedLessThanOrEqual, x, y),
+                    ">" => b.ins().icmp(IntCC::SignedGreaterThan, x, y),
+                    ">=" => b.ins().icmp(IntCC::SignedGreaterThanOrEqual, x, y),
+                    _ => return Err(format!("unknown operator {op}")),
+                };
+                let v = if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") { b.ins().uextend(types::I64, v) } else { v };
+                self.release_temps(b, &operand_temps);
+                return Ok(v);
+            }
+
+            // Boolean, pointer, class, and other i64-typed values.
+            let x = coerce(b, x, ta, ir::IrType::I64);
+            let y = coerce(b, y, tc, ir::IrType::I64);
+            let v = match op.as_str() {
+                "==" => b.ins().icmp(IntCC::Equal, x, y),
+                "!=" => b.ins().icmp(IntCC::NotEqual, x, y),
+                _ => return Err(format!("unknown operator {op}")),
+            };
+            let v = b.ins().uextend(types::I64, v);
+            self.release_temps(b, &operand_temps);
+            Ok(v)
+        }
         Expr::CallClosure(callee) => { let closure = self.emit(b, callee, vars)?; let callee_id = self.m.declare_func_in_func(self.closure_call, b.func); let call = b.ins().call(callee_id, &[closure]); let raw = b.func.dfg.inst_results(call)[0]; let result = b.ins().bitcast(types::F64, MemFlags::new(), raw); if self.expr_is_owned_closure(callee) { self.emit_closure_drop(b, closure); } Ok(result) },
         Expr::Call(n, a) | Expr::CallGeneric(n, _, a) => { if let Some(op) = stdlib::StdOp::of(n) { self.pending_temps.push(Vec::new()); let result = stdlib::emit_std_call(self, b, op, a, vars); let temps = self.pending_temps.pop().unwrap_or_default(); self.release_temps(b, &temps); result } else if self.active_kinds.get(n) == Some(&ir::IrType::ClosureNumber) { let closure_val = b.use_var(*vars.get(n).ok_or_else(|| format!("unknown closure {n}"))?); let callee = self.m.declare_func_in_func(self.closure_call, b.func); let call = b.ins().call(callee, &[closure_val]); let raw = b.func.dfg.inst_results(call)[0]; Ok(b.ins().bitcast(types::F64, MemFlags::new(), raw)) } else if let Some(&fid) = self.extern_funcs.get(n) { self.emit_extern_call(b, n, fid, a, vars) } else { let id = *self.funcs.get(n).ok_or_else(|| format!("unknown function {n}"))?; let params = self.param_types.get(n).cloned().unwrap_or_default(); let mut xs = Vec::new(); for (i, a) in a.iter().enumerate() { let exp = params.get(i).copied().unwrap_or(ir::IrType::Number); let x = self.emit_as(b, a, vars, exp)?; xs.push(self.emit_owned(b, a, x, exp)); } let callee = self.m.declare_func_in_func(id, b.func); let call = b.ins().call(callee, &xs); Ok(b.func.dfg.inst_results(call)[0]) } }
         Expr::Str(s) => { let id = if let Some(id) = self.strings.get(s) { *id } else { let id = self.m.declare_data(&format!("str{}", self.strings.len()), Linkage::Local, false, false).map_err(|e| e.to_string())?; let mut d = DataDescription::new(); let mut bytes = Vec::with_capacity(8 + s.len() + 1); bytes.extend_from_slice(&(s.len() as i64).to_ne_bytes()); bytes.extend_from_slice(s); bytes.push(0); d.define(bytes.into_boxed_slice()); self.m.define_data(id, &d).map_err(|e| e.to_string())?; let _ = self.strings.insert(s.clone(), id); id }; let gv = self.m.declare_data_in_func(id, b.func); let p = b.ins().symbol_value(types::I64, gv); let hdr = b.ins().iconst(types::I64, 8); let p = b.ins().iadd(p, hdr); let tag = b.ins().iconst(types::I64, i64::MIN | (1i64 << 62)); Ok(b.ins().bor(p, tag)) }

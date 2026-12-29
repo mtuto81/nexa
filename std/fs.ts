@@ -34,14 +34,26 @@ export function readFile(path: string): Buffer {
 }
 
 export function freeBuffer(buffer: Buffer): void {
-  if (std.ptrToNum(buffer.data) != 0) { mem.dealloc(buffer.data); }
+  if (std.ptrToNum(buffer.data) > 0) { mem.dealloc(buffer.data); }
+}
+
+// A single write(2) may be short (e.g. on pipes or near filesystem limits).
+// Keep issuing writes until the full buffer is delivered or the kernel errors.
+function writeAll(fd: i64, data: Pointer, length: i64): i64 {
+  let sent: i64 = 0;
+  while (sent < length) {
+    let n: i64 = sys.sysWrite(fd, std.ptrAdd(data, sent), length - sent);
+    if (n <= 0) { return n; }
+    sent = sent + n;
+  }
+  return sent;
 }
 
 export function writeFile(path: string, data: Buffer): i64 {
   let flags: i64 = sys.O_WRONLY + sys.O_CREAT + sys.O_TRUNC;
   let fd: i64 = sys.sysOpen(path, flags, 438);
   if (fd < 0) { return -1; }
-  let wrote: i64 = sys.sysWrite(fd, data.data, data.length);
+  let wrote: i64 = writeAll(fd, data.data, data.length);
   sys.sysClose(fd);
   return wrote;
 }
@@ -50,7 +62,7 @@ export function appendFile(path: string, data: Buffer): i64 {
   let flags: i64 = sys.O_WRONLY + sys.O_CREAT + sys.O_APPEND;
   let fd: i64 = sys.sysOpen(path, flags, 438);
   if (fd < 0) { return -1; }
-  let wrote: i64 = sys.sysWrite(fd, data.data, data.length);
+  let wrote: i64 = writeAll(fd, data.data, data.length);
   sys.sysClose(fd);
   return wrote;
 }
@@ -67,7 +79,7 @@ export function writeTextFile(path: string, data: string): i64 {
   let flags: i64 = sys.O_WRONLY + sys.O_CREAT + sys.O_TRUNC;
   let fd: i64 = sys.sysOpen(path, flags, 438);
   if (fd < 0) { return -1; }
-  let wrote: i64 = sys.sysWrite(fd, std.toCString(data), std.strlen(data));
+  let wrote: i64 = writeAll(fd, std.toCString(data), std.strlen(data));
   sys.sysClose(fd);
   return wrote;
 }
@@ -76,7 +88,7 @@ export function appendTextFile(path: string, data: string): i64 {
   let flags: i64 = sys.O_WRONLY + sys.O_CREAT + sys.O_APPEND;
   let fd: i64 = sys.sysOpen(path, flags, 438);
   if (fd < 0) { return -1; }
-  let wrote: i64 = sys.sysWrite(fd, std.toCString(data), std.strlen(data));
+  let wrote: i64 = writeAll(fd, std.toCString(data), std.strlen(data));
   sys.sysClose(fd);
   return wrote;
 }
